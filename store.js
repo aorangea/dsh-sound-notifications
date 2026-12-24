@@ -72,6 +72,7 @@ export function defaultConfig() {
   return {
     enabled: true,
     volume: DEFAULT_VOLUME,
+    taskbarFlash: true,
     sounds: Object.fromEntries(SOUND_EVENTS.map((kind) => [kind, defaultChoice(kind)])),
   }
 }
@@ -137,6 +138,10 @@ export function normalizeConfig(raw, libraryNames) {
   return {
     enabled: typeof source.enabled === 'boolean' ? source.enabled : fallback.enabled,
     volume: source.volume === undefined ? fallback.volume : clampVolume(source.volume),
+    taskbarFlash:
+      typeof source.taskbarFlash === 'boolean'
+        ? source.taskbarFlash
+        : fallback.taskbarFlash,
     sounds,
   }
 }
@@ -290,6 +295,8 @@ export function createSoundStore(options = {}) {
         const merged = {
           enabled: patch.enabled === undefined ? current.enabled : patch.enabled,
           volume: patch.volume === undefined ? current.volume : patch.volume,
+          taskbarFlash:
+            patch.taskbarFlash === undefined ? current.taskbarFlash : patch.taskbarFlash,
           sounds:
             patch.sounds && typeof patch.sounds === 'object' && !Array.isArray(patch.sounds)
               ? { ...current.sounds, ...patch.sounds }

@@ -10,6 +10,10 @@ import {
   createSoundStore,
   defaultRootDir,
 } from './store.js'
+import {
+  createTaskbarFlash,
+  TASKBAR_FLASH_EVENTS,
+} from './flash.js'
 
 export const inject = ['connection']
 
@@ -17,6 +21,7 @@ const BASE = '/api/sound-notifications'
 const MAX_CONFIG_BODY = 64 * 1024
 const MAX_UPLOAD_BODY = 12 * 1024 * 1024
 const MAX_DELETE_BODY = 8 * 1024
+const MAX_FLASH_BODY = 2 * 1024
 
 function json(status, value) {
   return new Response(JSON.stringify(value), {
@@ -62,6 +67,7 @@ export function apply(ctx, config = {}) {
       ? config.rootDir
       : defaultRootDir()
   const store = createSoundStore({ rootDir })
+  const taskbarFlash = createTaskbarFlash()
 
   async function withErrors(task) {
     try {
@@ -78,7 +84,8 @@ export function apply(ctx, config = {}) {
         path: `${BASE}/state`,
         methods: ['GET'],
         requestBody: 'buffered',
-        fetch: (request) => withErrors(() => handleState(store, request)),
+        fetch: (request) =>
+          withErrors(() => handleState(store, request, taskbarFlash)),
       },
     },
     {
@@ -96,7 +103,8 @@ export function apply(ctx, config = {}) {
         path: `${BASE}/config`,
         methods: ['POST'],
         requestBody: 'buffered',
-        fetch: (request) => withErrors(() => handleConfig(store, request)),
+        fetch: (request) =>
+          withErrors(() => handleConfig(store, request, taskbarFlash)),
       },
     },
     {
@@ -105,7 +113,8 @@ export function apply(ctx, config = {}) {
         path: `${BASE}/upload`,
         methods: ['POST'],
         requestBody: 'buffered',
-        fetch: (request) => withErrors(() => handleUpload(store, request)),
+        fetch: (request) =>
+          withErrors(() => handleUpload(store, request, taskbarFlash)),
       },
     },
     {
@@ -114,7 +123,18 @@ export function apply(ctx, config = {}) {
         path: `${BASE}/delete`,
         methods: ['POST'],
         requestBody: 'buffered',
-        fetch: (request) => withErrors(() => handleDelete(store, request)),
+        fetch: (request) =>
+          withErrors(() => handleDelete(store, request, taskbarFlash)),
+      },
+    },
+    {
+      name: 'flash',
+      route: {
+        path: `${BASE}/flash`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: (request) =>
+          withErrors(() => handleFlash(taskbarFlash, request)),
       },
     },
   ]
@@ -131,13 +151,18 @@ export function apply(ctx, config = {}) {
           // The owning Connection may already be tearing down.
         }
       }
+      taskbarFlash.stop()
     }
   }, 'dsh-sound-notifications: sound library routes')
 }
 
-async function handleState(store, request) {
+async function handleState(store, request, taskbarFlash) {
   if (request.method !== 'GET') return json(405, { ok: false, error: 'Method Not Allowed' })
-  return json(200, { ok: true, ...(await store.state()) })
+  return json(200, {
+    ok: true,
+    taskbarFlashSupported: taskbarFlash.supported,
+    ...(await store.state()),
+  })
 }
 
 async function handleFile(store, request) {
@@ -156,24 +181,62 @@ async function handleFile(store, request) {
   })
 }
 
-async function handleConfig(store, request) {
+async function handleConfig(store, request, taskbarFlash) {
   if (request.method !== 'POST') return json(405, { ok: false, error: 'Method Not Allowed' })
   const body = await readJson(request, MAX_CONFIG_BODY, '配置请求过大')
   const state = await store.saveConfig(body)
-  return json(200, { ok: true, ...state })
+  return json(200, {
+    ok: true,
+    taskbarFlashSupported: taskbarFlash.supported,
+    ...state,
+  })
 }
 
-async function handleUpload(store, request) {
+async function handleUpload(store, request, taskbarFlash) {
   if (request.method !== 'POST') return json(405, { ok: false, error: 'Method Not Allowed' })
   const body = await readJson(request, MAX_UPLOAD_BODY, '上传请求过大')
   const file = await store.upload(body?.name, body?.data)
   const state = await store.state()
-  return json(201, { ok: true, file, ...state })
+  return json(201, {
+    ok: true,
+    taskbarFlashSupported: taskbarFlash.supported,
+    file,
+    ...state,
+  })
 }
 
-async function handleDelete(store, request) {
+async function handleDelete(store, request, taskbarFlash) {
   if (request.method !== 'POST') return json(405, { ok: false, error: 'Method Not Allowed' })
   const body = await readJson(request, MAX_DELETE_BODY, '删除请求过大')
   const state = await store.delete(body?.name)
-  return json(200, { ok: true, ...state })
+  return json(200, {
+    ok: true,
+    taskbarFlashSupported: taskbarFlash.supported,
+    ...state,
+  })
+}
+
+async function handleFlash(taskbarFlash, request) {
+  if (request.method !== 'POST') return json(405, { ok: false, error: 'Method Not Allowed' })
+  const body = await readJson(request, MAX_FLASH_BODY, '任务栏闪烁请求过大')
+  const action = body?.action
+  if (action !== 'start' && action !== 'stop') {
+    const error = new Error('无效的任务栏闪烁操作')
+    error.status = 400
+    throw error
+  }
+
+  if (action === 'stop') {
+    taskbarFlash.stop()
+    return json(200, { ok: true, supported: taskbarFlash.supported, action })
+  }
+
+  const kind = body?.kind
+  if (kind !== undefined && !TASKBAR_FLASH_EVENTS.includes(kind)) {
+    const error = new Error('无效的任务栏闪烁事件')
+    error.status = 400
+    throw error
+  }
+  taskbarFlash.flash(kind)
+  return json(200, { ok: true, supported: taskbarFlash.supported, action })
 }

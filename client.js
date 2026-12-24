@@ -7,10 +7,11 @@ window.__ModuleLoader__.load({
 
     const STORAGE_KEY = 'dsh-sound-notifications:prefs:v1'
     const SOUNDS_KEY = 'dsh-sound-notifications:sounds:v1'
-    const DEFAULT_PREFS = { enabled: true, volume: 0.55 }
+    const DEFAULT_PREFS = { enabled: true, volume: 0.55, taskbarFlash: true }
     const API_BASE = '/api/sound-notifications'
     const MAX_UPLOAD_BYTES = 8 * 1024 * 1024
     const SOUND_EVENTS = ['completion', 'question', 'approval']
+    const TASKBAR_FLASH_EVENTS = ['completion', 'approval']
     const AUDIO_EXTENSIONS = ['wav', 'mp3', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus', 'webm']
 
     const EVENT_META = {
@@ -140,6 +141,10 @@ window.__ModuleLoader__.load({
       return {
         enabled: typeof saved?.enabled === 'boolean' ? saved.enabled : DEFAULT_PREFS.enabled,
         volume: saved?.volume === undefined ? DEFAULT_PREFS.volume : clampVolume(saved.volume),
+        taskbarFlash:
+          typeof saved?.taskbarFlash === 'boolean'
+            ? saved.taskbarFlash
+            : DEFAULT_PREFS.taskbarFlash,
         sounds: normalizeSounds(savedSounds),
       }
     }
@@ -149,7 +154,11 @@ window.__ModuleLoader__.load({
         // Keep v1's saved shape for compatibility with existing user prefs.
         win.localStorage?.setItem(
           STORAGE_KEY,
-          JSON.stringify({ enabled: prefs.enabled, volume: prefs.volume }),
+          JSON.stringify({
+            enabled: prefs.enabled,
+            volume: prefs.volume,
+            taskbarFlash: prefs.taskbarFlash,
+          }),
         )
         win.localStorage?.setItem(SOUNDS_KEY, JSON.stringify(cloneSounds(prefs.sounds)))
       } catch {
@@ -515,13 +524,19 @@ window.__ModuleLoader__.load({
         maxUploadBytes: MAX_UPLOAD_BYTES,
         maxFileBytes: 24 * 1024 * 1024,
         saved: false,
+        taskbarFlashSupported: false,
       }
       let saveChain = Promise.resolve()
+      let taskbarFlashPending = false
 
       function applyHostConfig(config) {
         if (!config || typeof config !== 'object') return
         if (typeof config.enabled === 'boolean') prefs.enabled = config.enabled
         if (config.volume !== undefined) prefs.volume = clampVolume(config.volume)
+        if (typeof config.taskbarFlash === 'boolean') {
+          prefs.taskbarFlash = config.taskbarFlash
+          if (!prefs.taskbarFlash) stopTaskbarFlash()
+        }
         prefs.sounds = normalizeSounds(config.sounds)
         savePreferences(win, prefs)
       }
@@ -530,6 +545,9 @@ window.__ModuleLoader__.load({
         if (!payload || typeof payload !== 'object') return
         if (applyConfig && payload.config) applyHostConfig(payload.config)
         if (typeof payload.saved === 'boolean') hostState.saved = payload.saved
+        if (typeof payload.taskbarFlashSupported === 'boolean') {
+          hostState.taskbarFlashSupported = payload.taskbarFlashSupported
+        }
         if (Array.isArray(payload.library)) {
           hostState.library = payload.library
             .filter(
@@ -557,6 +575,7 @@ window.__ModuleLoader__.load({
         return {
           enabled: prefs.enabled,
           volume: prefs.volume,
+          taskbarFlash: prefs.taskbarFlash,
           sounds: cloneSounds(prefs.sounds),
         }
       }
@@ -570,6 +589,7 @@ window.__ModuleLoader__.load({
           maxUploadBytes: hostState.maxUploadBytes,
           maxFileBytes: hostState.maxFileBytes,
           saved: hostState.saved,
+          taskbarFlashSupported: hostState.taskbarFlashSupported,
         }
       }
 
@@ -608,7 +628,31 @@ window.__ModuleLoader__.load({
         return engine.play(kind, { ...prefsArg, enabled: true })
       }
 
+      function startTaskbarFlash(kind) {
+        if (
+          !prefs.taskbarFlash ||
+          !TASKBAR_FLASH_EVENTS.includes(kind) ||
+          !hasFetch(win)
+        ) {
+          return false
+        }
+        taskbarFlashPending = true
+        requestJson(win, '/flash', jsonPost({ action: 'start', kind })).catch(() => {
+          // Taskbar flashing is optional and must never interfere with audio.
+        })
+        return true
+      }
+
+      function stopTaskbarFlash() {
+        if (!taskbarFlashPending) return false
+        taskbarFlashPending = false
+        if (!hasFetch(win)) return false
+        requestJson(win, '/flash', jsonPost({ action: 'stop' })).catch(() => {})
+        return true
+      }
+
       function notify(kind) {
+        if (TASKBAR_FLASH_EVENTS.includes(kind)) startTaskbarFlash(kind)
         if (!prefs.enabled || prefs.volume <= 0) return
         const choice = prefs.sounds[kind] ?? defaultChoice(kind)
         if (choice.source === 'builtin') {
@@ -720,6 +764,19 @@ window.__ModuleLoader__.load({
           persistConfig().catch(() => {})
           return { enabled: prefs.enabled, volume: prefs.volume }
         },
+        setTaskbarFlash(enabled) {
+          prefs.taskbarFlash = Boolean(enabled)
+          if (!prefs.taskbarFlash) stopTaskbarFlash()
+          savePreferences(win, prefs)
+          persistConfig().catch(() => {})
+          return { taskbarFlash: prefs.taskbarFlash }
+        },
+        flash(kind = 'completion') {
+          return startTaskbarFlash(kind)
+        },
+        stopFlash() {
+          return stopTaskbarFlash()
+        },
         setSound(kind, choice) {
           if (!SOUND_EVENTS.includes(kind)) return null
           prefs.sounds[kind] = normalizeChoice(kind, choice)
@@ -784,6 +841,18 @@ window.__ModuleLoader__.load({
           setConfigLocal((config) => ({ ...config, enabled }))
           api.setEnabled(enabled)
           setNotice({ kind: 'ok', text: enabled ? '自动音效提示已开启' : '自动音效提示已静音' })
+        }
+
+        const onToggleTaskbarFlash = (event) => {
+          const taskbarFlash = event.target.checked
+          setConfigLocal((config) => ({ ...config, taskbarFlash }))
+          api.setTaskbarFlash(taskbarFlash)
+          setNotice({
+            kind: 'ok',
+            text: taskbarFlash
+              ? '任务栏闪烁提醒已开启（授权 / 任务完成）'
+              : '任务栏闪烁提醒已关闭',
+          })
         }
 
         const onVolumeInput = (event) => {
@@ -1109,7 +1178,7 @@ window.__ModuleLoader__.load({
             h(
               'p',
               { style: { ...mutedStyle, marginTop: 6 } },
-              '任务完成、助手提问或等待授权时播放提示音。切到别的窗口后也能听见。',
+              '任务完成、助手提问或等待授权时播放提示音；等待授权和任务完成时还可让 Windows 任务栏图标闪烁。切到别的窗口后也能收到提醒。',
             ),
           ),
           noticeNode,
@@ -1152,6 +1221,21 @@ window.__ModuleLoader__.load({
                 { style: mutedStyle },
                 '音量同时作用于备用合成音和音效库文件。自动提示静音后，下面的「试听」仍会播放。',
               ),
+            ),
+            h(
+              'label',
+              { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: state.config.taskbarFlash,
+                onChange: onToggleTaskbarFlash,
+              }),
+              h('strong', { style: { fontSize: 14 } }, '任务栏图标闪烁提醒（授权 / 任务完成）'),
+            ),
+            h(
+              'p',
+              { style: mutedStyle },
+              '当助手等待授权、确认计划或任务完成时，让 Windows 任务栏的 DSH 图标持续闪烁；切回 DSH 窗口后自动停止。此提醒独立于提示音和音量，且仅在 Windows 桌面版生效。',
             ),
           ),
           h(
@@ -1271,17 +1355,22 @@ window.__ModuleLoader__.load({
         let disposed = false
 
         const onActivity = () => {
-          if (!disposed) engine.unlock()
+          if (disposed) return
+          engine.unlock()
+          stopTaskbarFlash()
         }
 
         win.addEventListener('pointerdown', onActivity, true)
         win.addEventListener('keydown', onActivity, true)
         win.addEventListener('touchstart', onActivity, { capture: true, passive: true })
+        win.addEventListener('focus', onActivity)
         win.__dshSoundNotifications = api
 
-        const unsubscribe = status.subscribe((snapshot) => {
+        const unsubscribe = status.subscribe(() => {
           if (disposed) return
-          const current = snapshotToStateMap(snapshot)
+          // HostObservable notifies without a payload; read the published face
+          // from getSnapshot(). The previous payload assumption dropped every event.
+          const current = snapshotToStateMap(status.getSnapshot())
           const signal = highestPriorityChange(previous, current, ctx, completionSignaled)
           previous = current
           if (signal) notify(signal)
@@ -1289,6 +1378,7 @@ window.__ModuleLoader__.load({
 
         return () => {
           disposed = true
+          stopTaskbarFlash()
           try {
             unsubscribe?.()
           } catch {
@@ -1297,6 +1387,7 @@ window.__ModuleLoader__.load({
           win.removeEventListener('pointerdown', onActivity, true)
           win.removeEventListener('keydown', onActivity, true)
           win.removeEventListener('touchstart', onActivity, true)
+          win.removeEventListener('focus', onActivity)
           if (win.__dshSoundNotifications === api) delete win.__dshSoundNotifications
           engine.dispose()
         }

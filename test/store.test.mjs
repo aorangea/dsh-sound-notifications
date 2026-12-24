@@ -28,6 +28,7 @@ test('creates the sound folder and starts with builtin defaults', async (t) => {
 
   assert.equal(state.saved, false)
   assert.deepEqual(state.config, defaultConfig())
+  assert.equal(state.config.taskbarFlash, true)
   assert.deepEqual(state.library, [])
   assert.equal(state.directory, path.join(root, 'sounds'))
   assert.equal('bundledSounds' in state, false)
@@ -66,6 +67,7 @@ test('uploads, deduplicates, reads, binds, and deletes audio files', async (t) =
 
   let state = await store.saveConfig({
     volume: 3,
+    taskbarFlash: false,
     sounds: {
       question: { source: 'file', name: '提示 (2).wav' },
       approval: { source: 'file', name: 'missing.wav' },
@@ -73,6 +75,7 @@ test('uploads, deduplicates, reads, binds, and deletes audio files', async (t) =
   })
   assert.equal(state.saved, true)
   assert.equal(state.config.volume, 1)
+  assert.equal(state.config.taskbarFlash, false)
   assert.deepEqual(state.config.sounds.question, {
     source: 'file',
     name: '提示 (2).wav',
@@ -86,6 +89,11 @@ test('uploads, deduplicates, reads, binds, and deletes audio files', async (t) =
   const restarted = createSoundStore({ rootDir: root })
   state = await restarted.state()
   assert.equal(state.config.sounds.question.name, '提示 (2).wav')
+  assert.equal(state.config.taskbarFlash, false)
+
+  state = await restarted.saveConfig({ volume: 0.4 })
+  assert.equal(state.config.volume, 0.4)
+  assert.equal(state.config.taskbarFlash, false)
 
   const file = await restarted.readFile('提示 (2).wav')
   assert.equal(file.mime, 'audio/wav')
@@ -172,7 +180,7 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
 
   assert.deepEqual(inject, ['connection'])
   apply(ctx, { rootDir: root })
-  assert.equal(registered.size, 5)
+  assert.equal(registered.size, 6)
   assert.equal(registered.has('GET /api/sound-notifications/bundled'), false)
   for (const route of registered.values()) {
     assert.equal(route.requestBody, 'buffered')
@@ -189,6 +197,7 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
   const stateBody = await stateResponse.json()
   assert.equal(stateBody.ok, true)
   assert.equal('bundledSounds' in stateBody, false)
+  assert.equal(typeof stateBody.taskbarFlashSupported, 'boolean')
 
   const uploadResponse = await route('POST', '/upload')(
     new Request('http://dsh.local/api/sound-notifications/upload', {
@@ -210,6 +219,7 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
       body: JSON.stringify({
         enabled: false,
         volume: 0.2,
+        taskbarFlash: false,
         sounds: { completion: { source: 'file', name: '提醒.wav' } },
       }),
     }),
@@ -217,6 +227,7 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
   assert.equal(configResponse.status, 200)
   const configBody = await configResponse.json()
   assert.equal(configBody.config.enabled, false)
+  assert.equal(configBody.config.taskbarFlash, false)
   assert.equal(configBody.config.sounds.completion.name, '提醒.wav')
 
   const fileResponse = await route('GET', '/file')(
@@ -246,6 +257,25 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
     source: 'builtin',
     name: 'completion',
   })
+
+  const flashResponse = await route('POST', '/flash')(
+    new Request('http://dsh.local/api/sound-notifications/flash', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'start', kind: 'approval' }),
+    }),
+  )
+  assert.equal(flashResponse.status, 200)
+  assert.equal((await flashResponse.json()).supported, stateBody.taskbarFlashSupported)
+
+  const badFlashResponse = await route('POST', '/flash')(
+    new Request('http://dsh.local/api/sound-notifications/flash', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'explode' }),
+    }),
+  )
+  assert.equal(badFlashResponse.status, 400)
 
   for (const cleanup of cleanups) cleanup()
   assert.equal(registered.size, 0)

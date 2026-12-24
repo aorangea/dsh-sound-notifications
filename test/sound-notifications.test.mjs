@@ -269,7 +269,9 @@ function createHarness({
   function publish(entries) {
     currentStatus =
       entries instanceof Map ? entries : new Map(Object.entries(entries).map(([id, value]) => [id, value]))
-    for (const listener of [...statusListeners]) listener(currentStatus)
+    // UiSessionStatus is a HostObservable: subscribers are notified without
+    // arguments and must read the new table through getSnapshot().
+    for (const listener of [...statusListeners]) listener()
   }
 
   function oscillators() {
@@ -495,7 +497,7 @@ test('persists volume and mute preferences without dropping or replaying events'
   assert.deepEqual(plain(harness.api.setEnabled(false)), { enabled: false, volume: 0.25 })
   assert.deepEqual(
     JSON.parse(harness.storage.get('dsh-sound-notifications:prefs:v1')),
-    { enabled: false, volume: 0.25 },
+    { enabled: false, volume: 0.25, taskbarFlash: true },
   )
 
   harness.publish({ s1: state({ running: false }) })
@@ -521,7 +523,7 @@ test('persists volume and mute preferences without dropping or replaying events'
 test('cleans up listeners, status monitoring, the debug API, and AudioContext', () => {
   const harness = createHarness({ initialStatus: { s1: state({ running: true }) } })
   harness.gesture()
-  assert.equal(harness.listeners.length, 3)
+  assert.equal(harness.listeners.length, 4)
   assert.equal(harness.audio.contexts.length, 1)
 
   harness.dispose()
@@ -535,6 +537,93 @@ test('cleans up listeners, status monitoring, the debug API, and AudioContext', 
   // Publishing after teardown has no listener left to create new audio.
   harness.publish({ s1: state({ pendingInteraction: { key: 'late', kind: 'approval' } }) })
   assert.equal(harness.oscillators().length, 0)
+})
+
+test('flashes for approval and completion even while muted, and stops when the window regains focus', () => {
+  const harness = createHarness({ initialStatus: { s1: state({ running: true }) } })
+  harness.gesture()
+  harness.api.setEnabled(false)
+  harness.api.setVolume(0)
+  const calls = []
+  harness.win.fetch = async (url, options = {}) => {
+    calls.push({
+      url: String(url),
+      body: options.body ? JSON.parse(options.body) : null,
+    })
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { ok: true, supported: true }
+      },
+    }
+  }
+  const flashCalls = () => calls.filter((call) => call.url.endsWith('/flash')).map((call) => call.body)
+
+  harness.publish({ s1: state({ running: false }) })
+  assert.deepEqual(flashCalls(), [{ action: 'start', kind: 'completion' }])
+
+  harness.publish({ s1: state({ pendingInteraction: { key: 'q1', kind: 'question' } }) })
+  harness.publish({ s1: state({ pendingInteraction: { key: 'a1', kind: 'approval' } }) })
+  assert.deepEqual(flashCalls(), [
+    { action: 'start', kind: 'completion' },
+    { action: 'start', kind: 'approval' },
+  ])
+  assert.equal(harness.oscillators().length, 0)
+
+  harness.gesture('focus')
+  assert.deepEqual(flashCalls().at(-1), { action: 'stop' })
+
+  // A duplicate stop is not sent again outside an active flash.
+  harness.gesture('pointerdown')
+  assert.equal(flashCalls().filter((body) => body.action === 'stop').length, 1)
+})
+
+test('persists taskbar flash opt-out, stops an active flash, and suppresses later flashes', async () => {
+  const harness = createHarness({ initialStatus: { s1: state({ running: true }) } })
+  harness.gesture()
+  const calls = []
+  harness.win.fetch = async (url, options = {}) => {
+    calls.push({
+      url: String(url),
+      body: options.body ? JSON.parse(options.body) : null,
+    })
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { ok: true, supported: true }
+      },
+    }
+  }
+
+  harness.publish({ s1: state({ running: false }) })
+  assert.deepEqual(plain(harness.api.setTaskbarFlash(false)), { taskbarFlash: false })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  const flashCalls = calls.filter((call) => call.url.endsWith('/flash'))
+  assert.deepEqual(flashCalls.map((call) => call.body), [
+    { action: 'start', kind: 'completion' },
+    { action: 'stop' },
+  ])
+  const configCall = calls.find((call) => call.url.endsWith('/config'))
+  assert.equal(configCall.body.taskbarFlash, false)
+  assert.equal(JSON.parse(harness.storage.get('dsh-sound-notifications:prefs:v1')).taskbarFlash, false)
+
+  harness.publish({ s1: state({ running: true }) })
+  harness.publish({ s1: state({ running: false }) })
+  harness.publish({ s1: state({ pendingInteraction: { key: 'a2', kind: 'approval' } }) })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(calls.filter((call) => call.url.endsWith('/flash')).length, 2)
+
+  assert.deepEqual(plain(harness.api.setTaskbarFlash(true)), { taskbarFlash: true })
+  harness.publish({ s1: state({ pendingInteraction: { key: 'a3', kind: 'approval' } }) })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(
+    calls.filter((call) => call.url.endsWith('/flash')).at(-1).body,
+    { action: 'start', kind: 'approval' },
+  )
 })
 
 test('degrades silently when WebAudio is unavailable', () => {
@@ -556,6 +645,7 @@ test('persists a per-event sound choice and exposes it to the settings UI', () =
   assert.deepEqual(plain(harness.api.getPreferences()), {
     enabled: true,
     volume: 0.55,
+    taskbarFlash: true,
     sounds: {
       completion: { source: 'builtin', name: 'completion' },
       question: { source: 'builtin', name: 'question' },
@@ -586,7 +676,7 @@ test('persists a per-event sound choice and exposes it to the settings UI', () =
   assert.equal(harness.api.setSound('unknown', { source: 'file', name: 'a.wav' }), null)
   assert.deepEqual(
     JSON.parse(harness.storage.get('dsh-sound-notifications:prefs:v1')),
-    { enabled: true, volume: 0.55 },
+    { enabled: true, volume: 0.55, taskbarFlash: true },
   )
 })
 
@@ -611,6 +701,9 @@ test('uploads a file through the Host API, plays the selected file, and falls ba
 
   harness.win.fetch = async (url, options = {}) => {
     requests.push({ url: String(url), options })
+    if (url.endsWith('/flash')) {
+      return respond(200, { ok: true, supported: true, action: 'start' })
+    }
     if (url.endsWith('/upload')) {
       const body = JSON.parse(options.body)
       uploadedName = body.name
@@ -687,6 +780,15 @@ test('previews an uploaded library file through the ordinary file route', async 
 
   const requested = []
   harness.win.fetch = async (url) => {
+    if (String(url).endsWith('/flash')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, supported: true }
+        },
+      }
+    }
     requested.push(String(url))
     return {
       ok: true,
@@ -714,6 +816,15 @@ test('plays the selected user file for events and falls back to the builtin tone
   harness.api.setSound('completion', { source: 'file', name: 'two-tone.mp3' })
   const requested = []
   harness.win.fetch = async (url) => {
+    if (String(url).endsWith('/flash')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, supported: true }
+        },
+      }
+    }
     requested.push(String(url))
     return {
       ok: true,

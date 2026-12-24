@@ -1,8 +1,10 @@
 # DSH 音效通知（dsh-sound-notifications）
 
-DSH 桌面客户端切到别的窗口后，任务完成、助手提问或等待授权时可能错过提示。本插件监听 `ctx.uiSession.sessionStatus` 播放提示音，并在 DSH 设置中提供「音效通知」页：三类事件默认可播放 WebAudio 备用合成音，也可以上传或手动放入自己的音频，支持试听、调节音量、选择音效和删除。
+当前 DSH 桌面客户端切到别的窗口后，任务完成、助手提问或等待授权时没有声音提示。这个插件监听 `ctx.uiSession.sessionStatus` 播放提示音，并在 DSH 设置中提供「音效通知」页：三类事件默认可播放 WebAudio 备用合成音，也可从音效库选择自己上传或手动放入的音频文件，能试听、调音量、上传、删除。
 
-> 本仓库只包含插件代码与文档，**不附带任何提示音音频文件**。需要的音效请自行准备并上传到本机音效库，或使用内置备用合成音。
+从 v0.5.0 起，Windows 桌面版还会在**等待授权 / 计划确认**和**任务完成**时让任务栏的 DSH 图标持续闪烁（类似微信、QQ 的来消息提醒），切回 DSH 窗口后自动停止。
+
+v0.5.1 修复了状态订阅回调收不到快照参数、导致三类事件全部不触发音效和任务栏闪烁的问题。`ctx.uiSession.sessionStatus` 是 `HostObservable`，订阅回调不带参数；插件现在在回调中通过 `getSnapshot()` 读取最新状态。
 
 ## 三种事件与默认音
 
@@ -12,8 +14,8 @@ DSH 桌面客户端切到别的窗口后，任务完成、助手提问或等待�
 | 助手提问 `question` | `question`，以及其他非授权待答交互 | 下行两音 |
 | 授权 / 计划确认 `approval` | `approval`、`plan-review` 阻塞 | 急促三音 |
 
-- 音效库里的文件都是普通用户音频，不区分任何内置类别。
-- 旧版配置中的 `orca` 文件绑定会回退到对应事件的备用合成音；当前配置文件版本为 1。
+- 音效库里的文件都是普通用户音频，不区分「Orca 提示音」等内置类别，也不随插件打包提示音。
+- 插件不再提供 `/bundled` 接口；旧的 `orca` 绑定会回退到对应事件的备用合成音，配置文件版本为 1。
 - 初次挂载时已有的待答和完成状态不会补响。
 - 同一个任务 `running` 结束与 `completionUnread` 标记若分两次到达，只响一次；下一次运行开始后才重新布防。
 - `origin === 'subagent'` 的后台子代理任务完成不响，避免多个子代理轮番完成时连续鸣响；但子代理的授权或提问仍会响。
@@ -22,37 +24,49 @@ DSH 桌面客户端切到别的窗口后，任务完成、助手提问或等待�
 - 音频文件读取或解码失败时回退到对应事件的备用合成音，不会变成静默。
 - 插件停用时移除状态监听、窗口事件和调试入口，并关闭 AudioContext。
 
-## 安装
+## 当前 Orca 提示音的存放方式
 
-要求 DSH 0.3.x、Node.js 20+。把本仓库放到本机插件目录，例如 `~/.dsh/plugins/dsh-sound-notifications`，然后在 DSH profile 的 `package.json` 里添加依赖：
-
-```jsonc
-{
-  "dependencies": {
-    "dsh-sound-notifications": "link:C:\\Users\\<你的用户名>\\.dsh\\plugins\\dsh-sound-notifications"
-  }
-}
-```
-
-安装依赖后，将 `dsh-sound-notifications` 加入该 profile 的 `dsh.profile.bundles`，重启或重载 DSH。
-
-## 在设置页使用
-
-打开 DSH 的 **设置 → 音效通知**：
-
-1. 顶部可开启/静音自动提示，并拖动音量滑块（备用合成音和音效库文件共用一个音量）。
-2. 「三种事件的音效」里，每类事件都有一个下拉框：默认选中备用合成音，也可选音效库里的音频文件。点「试听」立即播放当前选择；点「恢复默认」把该事件改回备用合成音。
-3. 「音效库」里点 **上传音频** 可一次选择多个文件（WAV / MP3 / OGG / M4A / AAC / FLAC / OPUS / WebM，单个不超过 8 MB，最多 200 个文件）。上传后在事件下拉框中选择即可生效，无需重启 DSH。
-4. 也可以直接把音频文件放进下面的目录，再点 **刷新列表**。目录中每个文件有独立的「试听」和「删除」按钮；删除正在被事件使用的文件时，该事件自动恢复备用合成音。
-5. 页面会把实际目录显示在「手动放置目录」下，可点「复制路径」。**目录是 DSH Host 侧的真实路径，不是浏览器沙箱路径。**
-
-默认目录（Windows）：
+从本机 Orca 拷贝的 9 个 MP3 已作为普通音效文件放入用户音效目录，可在设置页的音效库中试听、选择、删除，和手动上传的文件没有区别：
 
 ```text
 C:\Users\<用户名>\.dsh\sound-notifications\sounds
 ```
 
-其他系统为 `~/.dsh/sound-notifications/sounds`。也可以通过环境变量 `DSH_SOUND_NOTIFICATIONS_DIR` 指定完整目录。配置保存在同级的 `config.json`，不需要手工编辑。
+文件为 `two-tone.mp3`、`bong.mp3`、`thump.mp3`、`blip.mp3`、`sonar.mp3`、`blop.mp3`、`ding.mp3`、`clack.mp3`、`beep.mp3`。当前配置选择：任务完成 `two-tone.mp3`、助手提问 `ding.mp3`、授权 / 计划确认 `sonar.mp3`。
+
+## 在设置页使用
+
+打开 DSH 的 **设置 → 音效通知**：
+
+1. 顶部可开启/静音自动提示，并拖动音量滑块（备用合成音和音效库文件共用一个音量）；勾选「任务栏图标闪烁提醒（授权 / 任务完成）」可让 Windows 桌面版在等待授权或任务完成时闪烁任务栏图标。
+2. 「三种事件的音效」里，每类事件都有一个下拉框：默认选中备用合成音，也可选音效库里的音频文件。点「试听」立即播放当前选择；点「恢复默认」把该事件改回备用合成音。
+3. 「音效库」里点 **上传音频** 可一次选择多个文件（WAV / MP3 / OGG / M4A / AAC / FLAC / OPUS / WebM，单个不超过 8 MB）。上传后在事件下拉框中选择即可生效，无需重启 DSH。
+4. 也可以直接把音频文件放进下面的目录，再点 **刷新列表**。每个文件右侧有独立的「试听」和「删除」按钮；删除正在被事件使用的文件时，该事件自动恢复备用合成音。
+5. 页面会把实际目录显示在「手动放置目录」下，可点「复制路径」。**目录是 DSH Host 侧的真实 Windows 路径，不是浏览器沙箱路径。**
+
+默认目录：
+
+```text
+C:\Users\<用户名>\.dsh\sound-notifications\sounds
+```
+
+配置保存在同级的 `config.json`，不需要手工编辑。
+
+## 任务栏闪烁提醒（Windows 桌面版）
+
+- 触发条件：`approval`（等待授权或计划确认）与 `completion`（任务完成）会请求 DSH Desktop 的主窗口持续闪烁；普通提问 `question` 只响音效，不闪烁。
+- 闪烁**独立于音效开关和音量**：把自动提示静音或音量调为 0 后，闪烁仍会按开关设置执行；在设置页「任务栏图标闪烁提醒（授权 / 任务完成）」可单独关闭。
+- 停止条件：切回 DSH 窗口（窗口获得焦点）、在窗口内点击 / 按键 / 触摸、或插件停用时发送停止请求。启动时已有的待处理状态不会补闪。
+- 子代理的完成事件与音效规则一致：后台子代理完成不闪，阻塞的授权仍会闪。
+- 实现方式：DSH Desktop 的 Host 插件运行在 Electron Node 模式的子进程中，拿不到 Electron 的 `BrowserWindow`，因此插件带了一个很小的原生助手 `native/dsh-taskbar-flash.exe`（C# / .NET Framework 4.x，调用 `user32!FlashWindowEx`）。它通过 `--pid` 枚举父 Electron 主进程的可见窗口，只对这些窗口发送 `FLASHW_ALL | FLASHW_TIMERNOFG`，不修改 DSH 的 `app.asar`。
+- 仅在 **Windows 桌面版 Host**（`win32` + `ELECTRON_RUN_AS_NODE=1` + Electron 运行时）启用。DSH Web 或普通 CLI 环境没有任务栏图标，设置页里的开关仍可见但不会产生效果，也不会报错。
+- 原生助手源码在 `native/TaskbarFlash.cs`，可用 `native/build.ps1` 重新编译；缺少 exe 或启动失败时会安静降级，不影响提示音和对话。
+
+## 安装与同步
+
+开发源为本仓库，实际安装目录为 `C:\Users\<用户名>\.dsh\plugins\dsh-sound-notifications`。修改开发源后要同步到安装目录；profile 的 `node_modules\dsh-sound-notifications` 是指向安装目录的 Junction。
+
+同步 `index.js`、`client.js`、`flash.js` 或 `native/` 后，需要重启 DSH 桌面版让 Host 端新接口和客户端设置页一起生效。
 
 ## 浏览器控制台调试
 
@@ -65,6 +79,9 @@ __dshSoundNotifications.getState()             // 当前音效库、目录、配
 __dshSoundNotifications.refreshHostState()     // 重新读取 Host 状态
 __dshSoundNotifications.setVolume(0.35)        // 0–1，默认 0.55
 __dshSoundNotifications.setEnabled(false)      // 静音自动提示
+__dshSoundNotifications.setTaskbarFlash(false) // 关闭 / 开启任务栏闪烁
+__dshSoundNotifications.flash('approval')      // 手动触发一次（Windows 桌面版）
+__dshSoundNotifications.stopFlash()            // 停止正在进行的闪烁
 __dshSoundNotifications.setSound('question', { source: 'file', name: 'ding.mp3' })
 __dshSoundNotifications.preview('question')    // 试听当前选择
 __dshSoundNotifications.previewFile('ding.mp3') // 试听音效库中的指定文件
@@ -74,7 +91,7 @@ __dshSoundNotifications.previewFile('ding.mp3') // 试听音效库中的指定�
 
 ## Host 接口
 
-Host 半通过 `ctx.connection.fetch.register` 注册 5 条经过 DSH Connection 鉴权的同源接口，Web 与 Desktop 共用：
+Host 半通过 `ctx.connection.fetch.register` 注册 6 条经过 DSH Connection 鉴权的同源接口，Web 与 Desktop 共用：
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
@@ -83,17 +100,12 @@ Host 半通过 `ctx.connection.fetch.register` 注册 5 条经过 DSH Connection
 | POST | `/api/sound-notifications/config` | 保存开关、音量、各事件音效 |
 | POST | `/api/sound-notifications/upload` | 上传音频（JSON：`{ name, data: base64 }`） |
 | POST | `/api/sound-notifications/delete` | 删除音频并回退引用它的配置 |
-
-接口只接受音效库中的安全文件名，单次上传上限 8 MB，单文件读取上限 24 MB。
+| POST | `/api/sound-notifications/flash` | 任务栏闪烁控制（JSON：`{ action: 'start', kind: 'approval' \| 'completion' }` 或 `{ action: 'stop' }`） |
 
 ## 测试
 
-使用 Node 内置测试运行器，覆盖客户端状态监听、去重、优先级、试听与降级、音效库文件选择与回退，以及 Host 存储/路由（默认目录、上传、重名、持久化、删除回退、旧配置兼容、路径穿越、大小限制、并发上传）：
+使用 Node 内置测试运行器，覆盖客户端状态监听、去重、优先级、试听与降级、音效库文件选择与回退、任务栏闪烁请求/关闭/聚焦停止，以及 Host 存储/路由（默认目录、上传、重名、持久化、删除回退、旧 Orca 配置回退、路径穿越、大小限制、并发上传、闪烁接口）和原生助手调度降级：
 
 ```powershell
 npm test
 ```
-
-## License
-
-[MIT](./LICENSE)
