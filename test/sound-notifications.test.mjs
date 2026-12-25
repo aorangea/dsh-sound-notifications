@@ -154,17 +154,80 @@ function createAudioRecorder() {
   return { contexts, FakeAudioContext }
 }
 
+function createFakeDom({ sessionIds = [], workspaceIds = [] } = {}) {
+  const makeRow = (key) => {
+    const attrs = new Map([['data-row-key', key]])
+    return {
+      key,
+      getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      hasAttribute: (name) => attrs.has(name),
+      removeAttribute: (name) => attrs.delete(name),
+    }
+  }
+  const sessionRows = sessionIds.map((id) => makeRow(`session:${id}`))
+  const workspaceRows = workspaceIds.map((id) => makeRow(`workspace:${id}`))
+  const allRows = [...sessionRows, ...workspaceRows]
+  const styles = []
+  const doc = {
+    head: {
+      appendChild(element) {
+        styles.push(element)
+      },
+    },
+    body: {},
+    documentElement: {
+      appendChild(element) {
+        styles.push(element)
+      },
+    },
+    getElementById(id) {
+      return styles.find((element) => element.id === id) || null
+    },
+    createElement(tagName) {
+      return {
+        tagName: String(tagName).toUpperCase(),
+        id: '',
+        textContent: '',
+        remove() {
+          const index = styles.indexOf(this)
+          if (index >= 0) styles.splice(index, 1)
+        },
+      }
+    },
+    querySelectorAll(selector) {
+      if (selector === '[data-row-key^="session:"]') return sessionRows
+      if (selector === '[data-row-key^="workspace:"]') return workspaceRows
+      if (selector === '[data-dsh-ntf-attention]') {
+        return allRows.filter((row) => row.hasAttribute('data-dsh-ntf-attention'))
+      }
+      return []
+    },
+  }
+  return { doc, sessionRows, workspaceRows, allRows, styles }
+}
+
 function createHarness({
   initialStatus = new Map(),
   rows = {},
   withAudio = true,
   defaults = 'builtin',
+  dom = null,
+  workspaces = { items: [], archivedSessionIds: [] },
+  legacyPreferences = null,
+  legacySounds = null,
 } = {}) {
   const audio = createAudioRecorder()
   const storage = new Map()
+  if (legacyPreferences !== null) {
+    storage.set('dsh-sound-notifications:prefs:v1', JSON.stringify(legacyPreferences))
+  }
+  if (legacySounds !== null) {
+    storage.set('dsh-sound-notifications:sounds:v1', JSON.stringify(legacySounds))
+  }
   if (defaults === 'builtin') {
     storage.set(
-      'dsh-sound-notifications:sounds:v1',
+      'dsh-notifications:sounds:v1',
       JSON.stringify({
         completion: { source: 'builtin', name: 'completion' },
         question: { source: 'builtin', name: 'question' },
@@ -174,9 +237,16 @@ function createHarness({
   }
   const windowListeners = []
   const statusListeners = new Set()
+  const sessionListeners = new Set()
+  const workspaceListeners = new Set()
   const slotRegistrations = []
   let currentStatus = new Map(Object.entries(initialStatus))
+  let currentWorkspaces = workspaces
   let definition = null
+  const rafQueue = new Map()
+  let rafSeq = 1
+  const observers = []
+  const fakeDom = dom ? createFakeDom(dom) : null
 
   const win = {
     localStorage: {
@@ -208,10 +278,32 @@ function createHarness({
     },
   }
   if (withAudio) win.AudioContext = audio.FakeAudioContext
+  if (fakeDom) {
+    win.document = fakeDom.doc
+    win.requestAnimationFrame = (callback) => {
+      const id = rafSeq++
+      rafQueue.set(id, callback)
+      return id
+    }
+    win.cancelAnimationFrame = (id) => {
+      rafQueue.delete(id)
+    }
+    win.MutationObserver = class {
+      constructor(callback) {
+        this.callback = callback
+        this.disconnected = false
+        observers.push(this)
+      }
+      observe() {}
+      disconnect() {
+        this.disconnected = true
+      }
+    }
+  }
 
   const sandbox = { window: win, console }
   vm.runInNewContext(clientSource, sandbox, { filename: 'client.js' })
-  assert.equal(definition.id, 'dsh-sound-notifications')
+  assert.equal(definition.id, 'dsh-notifications')
 
   const fakeReact = {
     createElement() {
@@ -245,6 +337,19 @@ function createHarness({
     sessions: {
       list: {
         getSnapshot: () => ({ byId: rows }),
+        subscribe(listener) {
+          sessionListeners.add(listener)
+          return () => sessionListeners.delete(listener)
+        },
+      },
+    },
+    workspaces: {
+      list: {
+        getSnapshot: () => currentWorkspaces,
+        subscribe(listener) {
+          workspaceListeners.add(listener)
+          return () => workspaceListeners.delete(listener)
+        },
       },
     },
     effect(callback) {
@@ -292,6 +397,27 @@ function createHarness({
     while (cleanups.length) cleanups.pop()()
   }
 
+  function flushRaf() {
+    const entries = [...rafQueue.values()]
+    rafQueue.clear()
+    for (const callback of entries) callback()
+  }
+
+  function mutate() {
+    for (const observer of observers) {
+      if (!observer.disconnected) observer.callback()
+    }
+  }
+
+  function publishSessions() {
+    for (const listener of [...sessionListeners]) listener()
+  }
+
+  function publishWorkspaces(next = currentWorkspaces) {
+    currentWorkspaces = next
+    for (const listener of [...workspaceListeners]) listener()
+  }
+
   return {
     audio,
     ctx,
@@ -299,15 +425,24 @@ function createHarness({
     plugin,
     rows,
     win,
-    api: win.__dshSoundNotifications,
+    api: win.__dshNotifications,
     listeners: windowListeners,
     statusListeners,
+    sessionListeners,
+    workspaceListeners,
+    fakeDom,
+    rafQueue,
+    observers,
     slotRegistrations,
     current: () => currentStatus,
     publish,
     oscillators,
     frequencies,
     gesture,
+    flushRaf,
+    mutate,
+    publishSessions,
+    publishWorkspaces,
     dispose,
   }
 }
@@ -326,12 +461,13 @@ test('registers as a client plugin and stays silent for pre-existing status', ()
     'uiSession',
     'uiSession.sessionStatus',
     'sessions',
+    'workspaces',
     'slots',
   ])
   assert.equal(harness.slotRegistrations.length, 1)
   assert.equal(harness.slotRegistrations[0].options.name, 'settings.section')
-  assert.equal(harness.slotRegistrations[0].options.id, 'sound-notifications')
-  assert.equal(harness.slotRegistrations[0].options.label, '音效通知')
+  assert.equal(harness.slotRegistrations[0].options.id, 'notifications')
+  assert.equal(harness.slotRegistrations[0].options.label, '通知')
   assert.ok(harness.api)
   assert.equal(harness.api.getAudioState(), 'locked')
   assert.equal(harness.statusListeners.size, 1)
@@ -496,8 +632,8 @@ test('persists volume and mute preferences without dropping or replaying events'
   assert.deepEqual(plain(harness.api.setVolume(0.25)), { enabled: true, volume: 0.25 })
   assert.deepEqual(plain(harness.api.setEnabled(false)), { enabled: false, volume: 0.25 })
   assert.deepEqual(
-    JSON.parse(harness.storage.get('dsh-sound-notifications:prefs:v1')),
-    { enabled: false, volume: 0.25, taskbarFlash: true },
+    JSON.parse(harness.storage.get('dsh-notifications:prefs:v1')),
+    { enabled: false, volume: 0.25, taskbarFlash: true, titleBlink: true },
   )
 
   harness.publish({ s1: state({ running: false }) })
@@ -530,7 +666,7 @@ test('cleans up listeners, status monitoring, the debug API, and AudioContext', 
 
   assert.equal(harness.statusListeners.size, 0)
   assert.equal(harness.listeners.length, 0)
-  assert.equal(harness.win.__dshSoundNotifications, undefined)
+  assert.equal(harness.win.__dshNotifications, undefined)
   assert.equal(harness.audio.contexts[0].state, 'closed')
   assert.equal(harness.audio.contexts[0].closeCalls, 1)
 
@@ -609,7 +745,7 @@ test('persists taskbar flash opt-out, stops an active flash, and suppresses late
   ])
   const configCall = calls.find((call) => call.url.endsWith('/config'))
   assert.equal(configCall.body.taskbarFlash, false)
-  assert.equal(JSON.parse(harness.storage.get('dsh-sound-notifications:prefs:v1')).taskbarFlash, false)
+  assert.equal(JSON.parse(harness.storage.get('dsh-notifications:prefs:v1')).taskbarFlash, false)
 
   harness.publish({ s1: state({ running: true }) })
   harness.publish({ s1: state({ running: false }) })
@@ -646,6 +782,7 @@ test('persists a per-event sound choice and exposes it to the settings UI', () =
     enabled: true,
     volume: 0.55,
     taskbarFlash: true,
+    titleBlink: true,
     sounds: {
       completion: { source: 'builtin', name: 'completion' },
       question: { source: 'builtin', name: 'question' },
@@ -656,7 +793,7 @@ test('persists a per-event sound choice and exposes it to the settings UI', () =
   const chosen = harness.api.setSound('question', { source: 'file', name: '有人吗.mp3' })
   assert.deepEqual(plain(chosen), { source: 'file', name: '有人吗.mp3' })
   assert.deepEqual(
-    JSON.parse(harness.storage.get('dsh-sound-notifications:sounds:v1')),
+    JSON.parse(harness.storage.get('dsh-notifications:sounds:v1')),
     {
       completion: { source: 'builtin', name: 'completion' },
       question: { source: 'file', name: '有人吗.mp3' },
@@ -675,8 +812,8 @@ test('persists a per-event sound choice and exposes it to the settings UI', () =
   )
   assert.equal(harness.api.setSound('unknown', { source: 'file', name: 'a.wav' }), null)
   assert.deepEqual(
-    JSON.parse(harness.storage.get('dsh-sound-notifications:prefs:v1')),
-    { enabled: true, volume: 0.55, taskbarFlash: true },
+    JSON.parse(harness.storage.get('dsh-notifications:prefs:v1')),
+    { enabled: true, volume: 0.55, taskbarFlash: true, titleBlink: true },
   )
 })
 
@@ -711,7 +848,7 @@ test('uploads a file through the Host API, plays the selected file, and falls ba
         ok: true,
         file: { name: body.name, size: 3, format: 'wav' },
         library: [{ name: body.name, size: 3, format: 'wav', modifiedAt: 1 }],
-        directory: 'C:\\Users\\demo\\.dsh\\sound-notifications\\sounds',
+        directory: 'C:\\Users\\demo\\.dsh\\notifications\\sounds',
         supportedExtensions: ['wav', 'mp3'],
         maxUploadBytes: 8 * 1024 * 1024,
         maxFileBytes: 24 * 1024 * 1024,
@@ -799,7 +936,7 @@ test('previews an uploaded library file through the ordinary file route', async 
     }
   }
   assert.equal(await harness.api.previewFile('ding.mp3'), true)
-  assert.equal(requested[0], '/api/sound-notifications/file?name=ding.mp3')
+  assert.equal(requested[0], '/api/notifications/file?name=ding.mp3')
   assert.deepEqual(harness.audio.contexts[0].decodedBytes, [7, 8, 9])
   assert.equal(harness.audio.contexts[0].bufferSources.length, 1)
   await assert.rejects(() => harness.api.previewFile('../config.json'), /无效的音效/)
@@ -838,7 +975,7 @@ test('plays the selected user file for events and falls back to the builtin tone
   harness.publish({ s1: state({ running: false }) })
   await new Promise((resolve) => setTimeout(resolve, 0))
   await new Promise((resolve) => setTimeout(resolve, 0))
-  assert.equal(requested[0], '/api/sound-notifications/file?name=two-tone.mp3')
+  assert.equal(requested[0], '/api/notifications/file?name=two-tone.mp3')
   assert.equal(harness.audio.contexts[0].bufferSources.length, 1)
   assert.deepEqual(harness.audio.contexts[0].decodedBytes, [3, 4, 5])
   assert.equal(harness.oscillators().length, 0)
@@ -855,4 +992,194 @@ test('plays the selected user file for events and falls back to the builtin tone
   await new Promise((resolve) => setTimeout(resolve, 0))
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.deepEqual(failing.frequencies(), [523.25, 659.25, 783.99])
+})
+
+test('falls back to legacy preferences and sounds, then migrates them on next save', () => {
+  const harness = createHarness({
+    defaults: null,
+    withAudio: false,
+    legacyPreferences: { enabled: false, volume: 0.2, taskbarFlash: false },
+    legacySounds: {
+      completion: { source: 'builtin', name: 'completion' },
+      question: { source: 'file', name: 'legacy.mp3' },
+      approval: { source: 'builtin', name: 'approval' },
+    },
+  })
+
+  assert.deepEqual(plain(harness.api.getPreferences()), {
+    enabled: false,
+    volume: 0.2,
+    taskbarFlash: false,
+    titleBlink: true,
+    sounds: {
+      completion: { source: 'builtin', name: 'completion' },
+      question: { source: 'file', name: 'legacy.mp3' },
+      approval: { source: 'builtin', name: 'approval' },
+    },
+  })
+
+  harness.api.setTitleBlink(false)
+  assert.deepEqual(JSON.parse(harness.storage.get('dsh-notifications:prefs:v1')), {
+    enabled: false,
+    volume: 0.2,
+    taskbarFlash: false,
+    titleBlink: false,
+  })
+  assert.deepEqual(JSON.parse(harness.storage.get('dsh-notifications:sounds:v1')), {
+    completion: { source: 'builtin', name: 'completion' },
+    question: { source: 'file', name: 'legacy.mp3' },
+    approval: { source: 'builtin', name: 'approval' },
+  })
+})
+
+test('blinks pending and completed session and workspace titles from status', () => {
+  const harness = createHarness({
+    withAudio: false,
+    dom: {
+      sessionIds: ['s-pending', 's-done', 's-fail', 's-archived', 's-sub', 's-idle'],
+      workspaceIds: ['w-pending', 'w-done', 'w-path', 'w-idle'],
+    },
+    rows: {
+      's-pending': { cwd: 'C:\\proj\\pending' },
+      's-done': { cwd: 'C:\\proj\\done' },
+      's-fail': { cwd: 'C:\\proj\\fail' },
+      's-archived': { cwd: 'C:\\proj\\arch' },
+      's-sub': { cwd: 'C:\\proj\\idle', origin: 'subagent' },
+      's-idle': { cwd: 'C:\\proj\\idle' },
+    },
+    workspaces: {
+      items: [
+        { workspaceId: 'w-pending', sessionIds: ['s-done', 's-pending'] },
+        { workspaceId: 'w-done', sessionIds: ['s-done'] },
+        { workspaceId: 'w-path', path: 'c:/proj/fail', sessionIds: [] },
+        { workspaceId: 'w-idle', path: 'C:\\proj\\idle', sessionIds: ['s-idle'] },
+      ],
+      archivedSessionIds: ['s-archived'],
+    },
+    initialStatus: {
+      's-pending': state({ pendingInteraction: { key: 'q1', kind: 'question' } }),
+      's-done': state({ completionUnread: true }),
+      's-fail': state({ completionFailed: true }),
+      's-archived': state({ completionUnread: true }),
+      's-sub': state({ completionUnread: true }),
+      's-idle': state({ running: true }),
+    },
+  })
+
+  const attr = (row) => row.getAttribute('data-dsh-ntf-attention')
+  const row = (key) => harness.fakeDom.allRows.find((candidate) => candidate.key === key)
+  assert.equal(harness.fakeDom.styles.length, 1)
+  assert.equal(harness.fakeDom.styles[0].id, 'dsh-notifications-attention-style')
+  assert.match(harness.fakeDom.styles[0].textContent, /dshNtfBlinkPending/)
+  assert.match(harness.fakeDom.styles[0].textContent, /dshNtfBlinkCompletion/)
+
+  assert.equal(attr(row('session:s-pending')), 'pending')
+  assert.equal(attr(row('session:s-done')), 'completion')
+  assert.equal(attr(row('session:s-fail')), 'completion')
+  assert.equal(attr(row('session:s-archived')), null)
+  assert.equal(attr(row('session:s-sub')), null)
+  assert.equal(attr(row('session:s-idle')), null)
+  assert.equal(attr(row('workspace:w-pending')), 'pending')
+  assert.equal(attr(row('workspace:w-done')), 'completion')
+  assert.equal(attr(row('workspace:w-path')), 'completion')
+  assert.equal(attr(row('workspace:w-idle')), null)
+
+  // Pending clears on s-pending; the workspace falls back to s-done's completion level.
+  harness.publish({
+    's-pending': state(),
+    's-done': state({ completionUnread: true }),
+    's-fail': state({ completionFailed: true }),
+    's-archived': state({ completionUnread: true }),
+    's-sub': state({ completionUnread: true }),
+    's-idle': state({ running: true }),
+  })
+  assert.equal(attr(row('session:s-pending')), null)
+  assert.equal(attr(row('session:s-done')), 'completion')
+  assert.equal(attr(row('workspace:w-pending')), 'completion')
+
+  // Clearing all attention removes the attributes again.
+  harness.publish({
+    's-pending': state(),
+    's-done': state(),
+    's-fail': state(),
+    's-archived': state(),
+    's-sub': state(),
+    's-idle': state(),
+  })
+  assert.deepEqual(harness.fakeDom.allRows.filter((item) => item.hasAttribute('data-dsh-ntf-attention')), [])
+
+  // A workspace snapshot update triggers a deferred re-render on the next frame.
+  harness.publish({
+    's-pending': state(),
+    's-done': state(),
+    's-fail': state({ completionUnread: true }),
+    's-archived': state(),
+    's-sub': state(),
+    's-idle': state(),
+  })
+  harness.flushRaf()
+  assert.equal(attr(row('session:s-fail')), 'completion')
+  assert.equal(attr(row('workspace:w-path')), 'completion')
+  harness.publishWorkspaces({
+    items: [
+      { workspaceId: 'w-pending', sessionIds: ['s-fail'] },
+      { workspaceId: 'w-done', sessionIds: ['s-done'] },
+      { workspaceId: 'w-path', path: 'C:\\proj\\fail', sessionIds: [] },
+      { workspaceId: 'w-idle', path: 'C:\\proj\\idle', sessionIds: ['s-idle'] },
+    ],
+    archivedSessionIds: ['s-archived'],
+  })
+  harness.flushRaf()
+  assert.equal(attr(row('workspace:w-pending')), 'completion')
+
+  // A DOM re-render schedules another frame; mutated rows get reconciled.
+  row('session:s-pending').setAttribute('data-dsh-ntf-attention', 'pending')
+  harness.mutate()
+  assert.equal(harness.rafQueue.size, 1)
+  harness.flushRaf()
+  assert.equal(attr(row('session:s-pending')), null)
+})
+
+test('title blink can be toggled off and is cleaned up on dispose', () => {
+  const harness = createHarness({
+    withAudio: false,
+    dom: { sessionIds: ['s1'], workspaceIds: ['w1'] },
+    rows: { s1: { cwd: 'C:\\proj\\a' } },
+    workspaces: { items: [{ workspaceId: 'w1', sessionIds: ['s1'] }], archivedSessionIds: [] },
+    initialStatus: { s1: state({ completionUnread: true }) },
+  })
+  const sessionRow = harness.fakeDom.sessionRows[0]
+  const workspaceRow = harness.fakeDom.workspaceRows[0]
+  assert.equal(sessionRow.getAttribute('data-dsh-ntf-attention'), 'completion')
+  assert.equal(workspaceRow.getAttribute('data-dsh-ntf-attention'), 'completion')
+  assert.equal(harness.statusListeners.size, 1)
+  assert.equal(harness.sessionListeners.size, 1)
+  assert.equal(harness.workspaceListeners.size, 1)
+  assert.equal(harness.observers.length, 1)
+
+  assert.deepEqual(plain(harness.api.setTitleBlink(false)), { titleBlink: false })
+  assert.equal(sessionRow.hasAttribute('data-dsh-ntf-attention'), false)
+  assert.equal(workspaceRow.hasAttribute('data-dsh-ntf-attention'), false)
+
+  // Status changes no longer mark rows while title blink is off.
+  harness.publish({
+    s1: state({ pendingInteraction: { key: 'q1', kind: 'question' } }),
+  })
+  assert.equal(sessionRow.hasAttribute('data-dsh-ntf-attention'), false)
+
+  // Still silent initially, but publishing restores attributes while the toggle is on.
+  harness.publish({ s1: state() })
+  harness.api.setTitleBlink(true)
+  harness.publish({ s1: state({ pendingInteraction: { key: 'q2', kind: 'approval' } }) })
+  assert.equal(sessionRow.getAttribute('data-dsh-ntf-attention'), 'pending')
+  assert.equal(workspaceRow.getAttribute('data-dsh-ntf-attention'), 'pending')
+
+  harness.dispose()
+  assert.equal(harness.statusListeners.size, 0)
+  assert.equal(harness.sessionListeners.size, 0)
+  assert.equal(harness.workspaceListeners.size, 0)
+  assert.equal(harness.observers[0].disconnected, true)
+  assert.equal(harness.fakeDom.styles.length, 0)
+  assert.equal(sessionRow.hasAttribute('data-dsh-ntf-attention'), false)
+  assert.equal(workspaceRow.hasAttribute('data-dsh-ntf-attention'), false)
 })

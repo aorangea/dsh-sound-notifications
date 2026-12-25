@@ -1,10 +1,8 @@
-# DSH 音效通知（dsh-sound-notifications）
+# DSH 通知（dsh-notifications）
 
-当前 DSH 桌面客户端切到别的窗口后，任务完成、助手提问或等待授权时没有声音提示。这个插件监听 `ctx.uiSession.sessionStatus` 播放提示音，并在 DSH 设置中提供「音效通知」页：三类事件默认可播放 WebAudio 备用合成音，也可从音效库选择自己上传或手动放入的音频文件，能试听、调音量、上传、删除。
+当前 DSH 桌面客户端切到别的窗口后，任务完成、助手提问或等待授权时没有声音和视觉提醒。这个插件监听 `ctx.uiSession.sessionStatus`，提供三类通知能力：提示音、Windows 任务栏图标闪烁、以及会话 / 工作区标题闪烁；并在 DSH 设置中提供「通知」页。
 
-从 v0.5.0 起，Windows 桌面版还会在**等待授权 / 计划确认**和**任务完成**时让任务栏的 DSH 图标持续闪烁（类似微信、QQ 的来消息提醒），切回 DSH 窗口后自动停止。
-
-v0.5.1 修复了状态订阅回调收不到快照参数、导致三类事件全部不触发音效和任务栏闪烁的问题。`ctx.uiSession.sessionStatus` 是 `HostObservable`，订阅回调不带参数；插件现在在回调中通过 `getSnapshot()` 读取最新状态。
+v0.6.0 起，原 `dsh-sound-notifications` 插件更名为 `dsh-notifications`，同时把原先位于 `dsh-session-manager` 中的会话标题闪烁提醒迁移到这里，由同一套状态订阅统一驱动。
 
 ## 三种事件与默认音
 
@@ -15,7 +13,7 @@ v0.5.1 修复了状态订阅回调收不到快照参数、导致三类事件全�
 | 授权 / 计划确认 `approval` | `approval`、`plan-review` 阻塞 | 急促三音 |
 
 - 音效库里的文件都是普通用户音频，不区分「Orca 提示音」等内置类别，也不随插件打包提示音。
-- 插件不再提供 `/bundled` 接口；旧的 `orca` 绑定会回退到对应事件的备用合成音，配置文件版本为 1。
+- 插件不提供 `/bundled` 接口；旧的 `orca` 绑定会回退到对应事件的备用合成音，配置文件版本为 1。
 - 初次挂载时已有的待答和完成状态不会补响。
 - 同一个任务 `running` 结束与 `completionUnread` 标记若分两次到达，只响一次；下一次运行开始后才重新布防。
 - `origin === 'subagent'` 的后台子代理任务完成不响，避免多个子代理轮番完成时连续鸣响；但子代理的授权或提问仍会响。
@@ -24,21 +22,39 @@ v0.5.1 修复了状态订阅回调收不到快照参数、导致三类事件全�
 - 音频文件读取或解码失败时回退到对应事件的备用合成音，不会变成静默。
 - 插件停用时移除状态监听、窗口事件和调试入口，并关闭 AudioContext。
 
+## 标题闪烁提醒
+
+从 `dsh-session-manager` 迁移而来，在左侧会话列表和项目列表中直接给标题文字加循环闪烁动画，不修改会话本身的状态：
+
+- 待处理（红色闪烁）：会话存在 `pendingInteraction`（助手提问、等待授权或计划确认等任何待答交互）。
+- 刚完成（琥珀色闪烁）：会话 `completionUnread` 或 `completionFailed` 为真。
+- 同一会话同时满足两类时显示待处理；`origin === 'subagent'` 的后台子代理会话和已归档会话不闪烁。
+- 工作区（项目）行会聚合其下会话：只要有待处理会话就显示待处理，否则有刚完成会话就显示刚完成；工作区没有 `sessionIds` 时按 `cwd` 与工作区 `path` 归一化匹配兜底。
+- 每次状态或会话/工作区列表变化、以及 DOM 重新渲染后都会重新计算；状态被清除（已读、交互已解决、运行重新开始）后动画自动消失。
+- 独立于声音开关、音量和任务栏闪烁开关，由设置页「标题闪烁提醒（会话 / 工作区）」或 `titleBlink` 配置单独控制，默认开启。
+
 ## 当前 Orca 提示音的存放方式
 
 从本机 Orca 拷贝的 9 个 MP3 已作为普通音效文件放入用户音效目录，可在设置页的音效库中试听、选择、删除，和手动上传的文件没有区别：
 
 ```text
-C:\Users\<用户名>\.dsh\sound-notifications\sounds
+C:\Users\cc134.WORKSTATION\.dsh\notifications\sounds
 ```
 
 文件为 `two-tone.mp3`、`bong.mp3`、`thump.mp3`、`blip.mp3`、`sonar.mp3`、`blop.mp3`、`ding.mp3`、`clack.mp3`、`beep.mp3`。当前配置选择：任务完成 `two-tone.mp3`、助手提问 `ding.mp3`、授权 / 计划确认 `sonar.mp3`。
 
+### 从旧版本迁移
+
+- 数据目录改为 `~/.dsh/notifications`。首次运行时会自动把旧的 `~/.dsh/sound-notifications`（配置、音效库、自上传文件）复制到新目录；旧目录保留作为备份。
+- 浏览器端偏好设置和音效选择改用新的 `localStorage` 键；首次保存前会回退读取旧 `dsh-sound-notifications:*` 键，下一次保存自动写入新键。
+- Host 路由前缀由 `/api/sound-notifications` 改为 `/api/notifications`，设置页插槽 id 由 `sound-notifications` 改为 `notifications`，调试句柄由 `window.__dshSoundNotifications` 改为 `window.__dshNotifications`。
+- 仍可通过环境变量 `DSH_NOTIFICATIONS_DIR` 指定数据目录；未设置时会兼容读取旧的 `DSH_SOUND_NOTIFICATIONS_DIR`。
+
 ## 在设置页使用
 
-打开 DSH 的 **设置 → 音效通知**：
+打开 DSH 的 **设置 → 通知**：
 
-1. 顶部可开启/静音自动提示，并拖动音量滑块（备用合成音和音效库文件共用一个音量）；勾选「任务栏图标闪烁提醒（授权 / 任务完成）」可让 Windows 桌面版在等待授权或任务完成时闪烁任务栏图标。
+1. 顶部可开启/静音自动提示，拖动音量滑块（备用合成音和音效库文件共用一个音量）；勾选「标题闪烁提醒（会话 / 工作区）」控制标题动画；勾选「任务栏图标闪烁提醒（授权 / 任务完成）」可让 Windows 桌面版在等待授权或任务完成时闪烁任务栏图标。
 2. 「三种事件的音效」里，每类事件都有一个下拉框：默认选中备用合成音，也可选音效库里的音频文件。点「试听」立即播放当前选择；点「恢复默认」把该事件改回备用合成音。
 3. 「音效库」里点 **上传音频** 可一次选择多个文件（WAV / MP3 / OGG / M4A / AAC / FLAC / OPUS / WebM，单个不超过 8 MB）。上传后在事件下拉框中选择即可生效，无需重启 DSH。
 4. 也可以直接把音频文件放进下面的目录，再点 **刷新列表**。每个文件右侧有独立的「试听」和「删除」按钮；删除正在被事件使用的文件时，该事件自动恢复备用合成音。
@@ -47,7 +63,7 @@ C:\Users\<用户名>\.dsh\sound-notifications\sounds
 默认目录：
 
 ```text
-C:\Users\<用户名>\.dsh\sound-notifications\sounds
+C:\Users\<用户名>\.dsh\notifications\sounds
 ```
 
 配置保存在同级的 `config.json`，不需要手工编辑。
@@ -64,27 +80,28 @@ C:\Users\<用户名>\.dsh\sound-notifications\sounds
 
 ## 安装与同步
 
-开发源为本仓库，实际安装目录为 `C:\Users\<用户名>\.dsh\plugins\dsh-sound-notifications`。修改开发源后要同步到安装目录；profile 的 `node_modules\dsh-sound-notifications` 是指向安装目录的 Junction。
+开发源为本仓库，实际安装目录为 `C:\Users\<用户名>\.dsh\plugins\dsh-notifications`。修改开发源后要同步到安装目录；profile 的依赖、锁文件以及 `node_modules\dsh-notifications` Junction 都指向安装目录。
 
-同步 `index.js`、`client.js`、`flash.js` 或 `native/` 后，需要重启 DSH 桌面版让 Host 端新接口和客户端设置页一起生效。
+同步 `index.js`、`client.js`、`flash.js`、`store.js`、`package.json`、`cordis.patch.yml` 或 `native/` 后，需要重启 DSH 桌面版让 Host 端新接口和客户端设置页一起生效。
 
 ## 浏览器控制台调试
 
-插件启用后在页面暴露 `window.__dshSoundNotifications`：
+插件启用后在页面暴露 `window.__dshNotifications`：
 
 ```js
-__dshSoundNotifications.getAudioState()        // "locked" | "running" | "suspended" | "closed" | "unavailable"
-__dshSoundNotifications.test('completion')     // 试听当前选择对应的合成音/文件
-__dshSoundNotifications.getState()             // 当前音效库、目录、配置
-__dshSoundNotifications.refreshHostState()     // 重新读取 Host 状态
-__dshSoundNotifications.setVolume(0.35)        // 0–1，默认 0.55
-__dshSoundNotifications.setEnabled(false)      // 静音自动提示
-__dshSoundNotifications.setTaskbarFlash(false) // 关闭 / 开启任务栏闪烁
-__dshSoundNotifications.flash('approval')      // 手动触发一次（Windows 桌面版）
-__dshSoundNotifications.stopFlash()            // 停止正在进行的闪烁
-__dshSoundNotifications.setSound('question', { source: 'file', name: 'ding.mp3' })
-__dshSoundNotifications.preview('question')    // 试听当前选择
-__dshSoundNotifications.previewFile('ding.mp3') // 试听音效库中的指定文件
+__dshNotifications.getAudioState()        // "locked" | "running" | "suspended" | "closed" | "unavailable"
+__dshNotifications.test('completion')     // 试听当前选择对应的合成音/文件
+__dshNotifications.getState()             // 当前音效库、目录、配置
+__dshNotifications.refreshHostState()     // 重新读取 Host 状态
+__dshNotifications.setVolume(0.35)        // 0–1，默认 0.55
+__dshNotifications.setEnabled(false)      // 静音自动提示
+__dshNotifications.setTitleBlink(false)   // 关闭 / 开启标题闪烁
+__dshNotifications.setTaskbarFlash(false) // 关闭 / 开启任务栏闪烁
+__dshNotifications.flash('approval')      // 手动触发一次（Windows 桌面版）
+__dshNotifications.stopFlash()            // 停止正在进行的闪烁
+__dshNotifications.setSound('question', { source: 'file', name: 'ding.mp3' })
+__dshNotifications.preview('question')    // 试听当前选择
+__dshNotifications.previewFile('ding.mp3') // 试听音效库中的指定文件
 ```
 
 若 `getAudioState()` 是 `locked`，在页面上点一下即可解锁。`unavailable` 表示当前环境没有 WebAudio，插件会安静跳过，不影响任务本身。
@@ -95,16 +112,16 @@ Host 半通过 `ctx.connection.fetch.register` 注册 6 条经过 DSH Connection
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/sound-notifications/state` | 当前配置、音效库、目录、上限 |
-| GET | `/api/sound-notifications/file?name=...` | 读取音效库音频文件（`audio/*`） |
-| POST | `/api/sound-notifications/config` | 保存开关、音量、各事件音效 |
-| POST | `/api/sound-notifications/upload` | 上传音频（JSON：`{ name, data: base64 }`） |
-| POST | `/api/sound-notifications/delete` | 删除音频并回退引用它的配置 |
-| POST | `/api/sound-notifications/flash` | 任务栏闪烁控制（JSON：`{ action: 'start', kind: 'approval' \| 'completion' }` 或 `{ action: 'stop' }`） |
+| GET | `/api/notifications/state` | 当前配置、音效库、目录、上限 |
+| GET | `/api/notifications/file?name=...` | 读取音效库音频文件（`audio/*`） |
+| POST | `/api/notifications/config` | 保存开关、音量、标题闪烁、任务栏闪烁、各事件音效 |
+| POST | `/api/notifications/upload` | 上传音频（JSON：`{ name, data: base64 }`） |
+| POST | `/api/notifications/delete` | 删除音频并回退引用它的配置 |
+| POST | `/api/notifications/flash` | 任务栏闪烁控制（JSON：`{ action: 'start', kind: 'approval' \| 'completion' }` 或 `{ action: 'stop' }`） |
 
 ## 测试
 
-使用 Node 内置测试运行器，覆盖客户端状态监听、去重、优先级、试听与降级、音效库文件选择与回退、任务栏闪烁请求/关闭/聚焦停止，以及 Host 存储/路由（默认目录、上传、重名、持久化、删除回退、旧 Orca 配置回退、路径穿越、大小限制、并发上传、闪烁接口）和原生助手调度降级：
+使用 Node 内置测试运行器，覆盖客户端状态监听、去重、优先级、试听与降级、音效库文件选择与回退、旧偏好迁移、会话/工作区标题闪烁与清理、任务栏闪烁请求/关闭/聚焦停止，以及 Host 存储/路由（默认配置、上传、重名、持久化、删除回退、旧 Orca 配置回退、路径穿越、大小限制、并发上传、闪烁接口）和原生助手调度降级：
 
 ```powershell
 npm test

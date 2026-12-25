@@ -1,14 +1,22 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-sound-notifications',
+  id: 'dsh-notifications',
   factory(require) {
     const module = { exports: {} }
     const React = require('react')
     const h = React.createElement
 
-    const STORAGE_KEY = 'dsh-sound-notifications:prefs:v1'
-    const SOUNDS_KEY = 'dsh-sound-notifications:sounds:v1'
-    const DEFAULT_PREFS = { enabled: true, volume: 0.55, taskbarFlash: true }
-    const API_BASE = '/api/sound-notifications'
+    const STORAGE_KEY = 'dsh-notifications:prefs:v1'
+    const SOUNDS_KEY = 'dsh-notifications:sounds:v1'
+    // Keys written by the plugin before it was renamed to dsh-notifications.
+    const LEGACY_STORAGE_KEY = 'dsh-sound-notifications:prefs:v1'
+    const LEGACY_SOUNDS_KEY = 'dsh-sound-notifications:sounds:v1'
+    const DEFAULT_PREFS = {
+      enabled: true,
+      volume: 0.55,
+      taskbarFlash: true,
+      titleBlink: true,
+    }
+    const API_BASE = '/api/notifications'
     const MAX_UPLOAD_BYTES = 8 * 1024 * 1024
     const SOUND_EVENTS = ['completion', 'question', 'approval']
     const TASKBAR_FLASH_EVENTS = ['completion', 'approval']
@@ -129,12 +137,20 @@ window.__ModuleLoader__.load({
       let saved = null
       let savedSounds = null
       try {
-        saved = JSON.parse(win.localStorage?.getItem(STORAGE_KEY) ?? 'null')
+        const raw =
+          win.localStorage?.getItem(STORAGE_KEY) ??
+          win.localStorage?.getItem(LEGACY_STORAGE_KEY) ??
+          'null'
+        saved = JSON.parse(raw)
       } catch {
         saved = null
       }
       try {
-        savedSounds = JSON.parse(win.localStorage?.getItem(SOUNDS_KEY) ?? 'null')
+        const raw =
+          win.localStorage?.getItem(SOUNDS_KEY) ??
+          win.localStorage?.getItem(LEGACY_SOUNDS_KEY) ??
+          'null'
+        savedSounds = JSON.parse(raw)
       } catch {
         savedSounds = null
       }
@@ -145,19 +161,21 @@ window.__ModuleLoader__.load({
           typeof saved?.taskbarFlash === 'boolean'
             ? saved.taskbarFlash
             : DEFAULT_PREFS.taskbarFlash,
+        titleBlink:
+          typeof saved?.titleBlink === 'boolean' ? saved.titleBlink : DEFAULT_PREFS.titleBlink,
         sounds: normalizeSounds(savedSounds),
       }
     }
 
     function savePreferences(win, prefs) {
       try {
-        // Keep v1's saved shape for compatibility with existing user prefs.
         win.localStorage?.setItem(
           STORAGE_KEY,
           JSON.stringify({
             enabled: prefs.enabled,
             volume: prefs.volume,
             taskbarFlash: prefs.taskbarFlash,
+            titleBlink: prefs.titleBlink,
           }),
         )
         win.localStorage?.setItem(SOUNDS_KEY, JSON.stringify(cloneSounds(prefs.sounds)))
@@ -513,6 +531,277 @@ window.__ModuleLoader__.load({
       return signal
     }
 
+    const ATTENTION_ATTR = 'data-dsh-ntf-attention'
+    const ATTENTION_STYLE_ID = 'dsh-notifications-attention-style'
+    const ATTENTION_STYLE_TEXT = `
+@keyframes dshNtfBlinkPending {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .22; }
+}
+@keyframes dshNtfBlinkCompletion {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .32; }
+}
+[data-row-key^="session:"][data-dsh-ntf-attention="pending"] > [class*="title"],
+[data-row-key^="session:"][data-dsh-ntf-attention="pending"] [class*="title"] {
+  animation: dshNtfBlinkPending 1.05s ease-in-out infinite !important;
+  color: #e5484d !important;
+  font-weight: 650 !important;
+}
+[data-row-key^="session:"][data-dsh-ntf-attention="completion"] > [class*="title"],
+[data-row-key^="session:"][data-dsh-ntf-attention="completion"] [class*="title"] {
+  animation: dshNtfBlinkCompletion 1.75s ease-in-out infinite !important;
+  color: #d97706 !important;
+  font-weight: 650 !important;
+}
+[data-row-key^="workspace:"][data-dsh-ntf-attention="pending"] [class*="projectText"] [class*="title"],
+[data-row-key^="workspace:"][data-dsh-ntf-attention="pending"] > [class*="title"] {
+  animation: dshNtfBlinkPending 1.05s ease-in-out infinite !important;
+  color: #e5484d !important;
+  font-weight: 650 !important;
+}
+[data-row-key^="workspace:"][data-dsh-ntf-attention="completion"] [class*="projectText"] [class*="title"],
+[data-row-key^="workspace:"][data-dsh-ntf-attention="completion"] > [class*="title"] {
+  animation: dshNtfBlinkCompletion 1.75s ease-in-out infinite !important;
+  color: #d97706 !important;
+  font-weight: 650 !important;
+}
+`
+
+    function readSnapshot(source) {
+      if (!source) return undefined
+      if (typeof source.getSnapshot === 'function') return source.getSnapshot()
+      if (typeof source === 'function') return source()
+      return source
+    }
+
+    function toEntries(value) {
+      if (!value) return []
+      if (value instanceof Map) return [...value.entries()]
+      if (Array.isArray(value)) {
+        return value
+          .filter((entry) => Array.isArray(entry) && entry.length >= 2)
+          .map((entry) => [entry[0], entry[1]])
+      }
+      if (typeof value[Symbol.iterator] === 'function') {
+        try {
+          return [...value].map((entry) => [entry?.[0], entry?.[1]])
+        } catch {
+          return []
+        }
+      }
+      if (typeof value === 'object') return Object.entries(value)
+      return []
+    }
+
+    function normPath(value) {
+      return String(value || '')
+        .replace(/\\/g, '/')
+        .replace(/\/+$/, '')
+        .replace(/^([A-Z]):/, (_, drive) => `${drive.toLowerCase()}:`)
+    }
+
+    // Titles that need the user's attention: pending approval/question beats a
+    // finished run. Subagent sessions and archived sessions never blink.
+    function computeAttentionState(ctx) {
+      const sessionsSnap = readSnapshot(ctx.sessions && ctx.sessions.list)
+      const byId =
+        sessionsSnap && sessionsSnap.byId && typeof sessionsSnap.byId === 'object'
+          ? sessionsSnap.byId
+          : {}
+      const wsSnap = readSnapshot(ctx.workspaces && ctx.workspaces.list)
+      const items = Array.isArray(wsSnap && wsSnap.items) ? wsSnap.items : []
+      const archived = new Set(
+        Array.isArray(wsSnap && wsSnap.archivedSessionIds) ? wsSnap.archivedSessionIds : [],
+      )
+      const attention = new Map()
+      for (const pair of toEntries(
+        readSnapshot(ctx.uiSession && ctx.uiSession.sessionStatus),
+      )) {
+        const id = pair[0]
+        const st = pair[1]
+        if (typeof id !== 'string' || !id || !st || typeof st !== 'object') continue
+        const summary = byId[id]
+        if (summary && summary.origin === 'subagent') continue
+        if (archived.has(id)) continue
+        if (st.pendingInteraction !== undefined && st.pendingInteraction !== null) {
+          attention.set(id, 'pending')
+        } else if (st.completionUnread === true || st.completionFailed === true) {
+          attention.set(id, 'completion')
+        }
+      }
+      return { byId, attention, items }
+    }
+
+    function createAttentionTracker(win, ctx, prefs) {
+      const doc = win.document
+      const subscriptions = []
+      let styleEl = null
+      let rafId = 0
+      let cancelScheduled = null
+      let observer = null
+      let disposed = false
+
+      function setFlag(el, name, value) {
+        try {
+          if (value === null || value === undefined) {
+            if (el.hasAttribute(name)) el.removeAttribute(name)
+          } else if (el.getAttribute(name) !== value) {
+            el.setAttribute(name, value)
+          }
+        } catch {}
+      }
+
+      function removeAllFlags() {
+        if (!doc) return
+        try {
+          doc.querySelectorAll(`[${ATTENTION_ATTR}]`).forEach((el) => {
+            try {
+              el.removeAttribute(ATTENTION_ATTR)
+            } catch {}
+          })
+        } catch {}
+      }
+
+      function applyDom() {
+        if (disposed || !doc) return
+        if (!prefs.titleBlink) {
+          removeAllFlags()
+          return
+        }
+        const state = computeAttentionState(ctx)
+        try {
+          for (const row of doc.querySelectorAll('[data-row-key^="session:"]')) {
+            const key = row.getAttribute('data-row-key') || ''
+            const id = key.slice('session:'.length)
+            if (!id) continue
+            setFlag(row, ATTENTION_ATTR, state.attention.get(id) || null)
+          }
+        } catch {}
+        try {
+          for (const row of doc.querySelectorAll('[data-row-key^="workspace:"]')) {
+            const key = row.getAttribute('data-row-key') || ''
+            const wsId = key.slice('workspace:'.length)
+            if (!wsId) continue
+            const item = state.items.find((w) => w && w.workspaceId === wsId)
+            if (!item) continue
+            const ids = Array.isArray(item.sessionIds) ? item.sessionIds : []
+            let level = null
+            for (const id of ids) {
+              const a = state.attention.get(id)
+              if (a === 'pending') {
+                level = 'pending'
+                break
+              }
+              if (a === 'completion') level = 'completion'
+            }
+            if (!level && item.path) {
+              const targetPath = normPath(item.path)
+              for (const [id, a] of state.attention) {
+                const summary = state.byId[id]
+                if (summary && summary.cwd && normPath(summary.cwd) === targetPath) {
+                  level = a
+                  break
+                }
+              }
+            }
+            setFlag(row, ATTENTION_ATTR, level)
+          }
+        } catch {}
+      }
+
+      function scheduleApply() {
+        if (disposed || !doc || rafId) return
+        const run = () => {
+          rafId = 0
+          cancelScheduled = null
+          if (disposed) return
+          applyDom()
+        }
+        try {
+          if (typeof win.requestAnimationFrame === 'function') {
+            rafId = win.requestAnimationFrame(run)
+            cancelScheduled = () => {
+              try {
+                win.cancelAnimationFrame?.(rafId)
+              } catch {}
+            }
+          } else {
+            rafId = win.setTimeout(run, 16)
+            cancelScheduled = () => {
+              try {
+                win.clearTimeout?.(rafId)
+              } catch {}
+            }
+          }
+        } catch {
+          rafId = 0
+        }
+      }
+
+      function subscribe(source) {
+        try {
+          if (!source || typeof source.subscribe !== 'function') return
+          const unsub = source.subscribe(() => scheduleApply())
+          if (typeof unsub === 'function') subscriptions.push(unsub)
+        } catch {}
+      }
+
+      if (doc) {
+        try {
+          styleEl = doc.getElementById(ATTENTION_STYLE_ID)
+          if (!styleEl) {
+            styleEl = doc.createElement('style')
+            styleEl.id = ATTENTION_STYLE_ID
+            styleEl.textContent = ATTENTION_STYLE_TEXT
+            ;(doc.head || doc.documentElement).appendChild(styleEl)
+          }
+        } catch {
+          styleEl = null
+        }
+        subscribe(ctx.sessions && ctx.sessions.list)
+        subscribe(ctx.workspaces && ctx.workspaces.list)
+        try {
+          const target = doc.body || doc.documentElement
+          const Observer = win.MutationObserver || (typeof MutationObserver !== 'undefined' ? MutationObserver : null)
+          if (target && typeof Observer === 'function') {
+            observer = new Observer(() => scheduleApply())
+            observer.observe(target, { childList: true, subtree: true })
+          }
+        } catch {}
+        applyDom()
+        scheduleApply()
+      }
+
+      return {
+        refresh() {
+          applyDom()
+        },
+        destroy() {
+          if (disposed) return
+          disposed = true
+          if (rafId) {
+            cancelScheduled?.()
+            rafId = 0
+          }
+          try {
+            observer?.disconnect()
+          } catch {}
+          for (const unsub of subscriptions) {
+            try {
+              unsub()
+            } catch {}
+          }
+          subscriptions.length = 0
+          removeAllFlags()
+          try {
+            styleEl?.remove()
+          } catch {}
+          styleEl = null
+        },
+      }
+    }
+
     function apply(ctx) {
       const win = window
       const prefs = loadPreferences(win)
@@ -528,6 +817,7 @@ window.__ModuleLoader__.load({
       }
       let saveChain = Promise.resolve()
       let taskbarFlashPending = false
+      let attentionTracker = null
 
       function applyHostConfig(config) {
         if (!config || typeof config !== 'object') return
@@ -536,6 +826,10 @@ window.__ModuleLoader__.load({
         if (typeof config.taskbarFlash === 'boolean') {
           prefs.taskbarFlash = config.taskbarFlash
           if (!prefs.taskbarFlash) stopTaskbarFlash()
+        }
+        if (typeof config.titleBlink === 'boolean') {
+          prefs.titleBlink = config.titleBlink
+          attentionTracker?.refresh()
         }
         prefs.sounds = normalizeSounds(config.sounds)
         savePreferences(win, prefs)
@@ -576,6 +870,7 @@ window.__ModuleLoader__.load({
           enabled: prefs.enabled,
           volume: prefs.volume,
           taskbarFlash: prefs.taskbarFlash,
+          titleBlink: prefs.titleBlink,
           sounds: cloneSounds(prefs.sounds),
         }
       }
@@ -771,6 +1066,13 @@ window.__ModuleLoader__.load({
           persistConfig().catch(() => {})
           return { taskbarFlash: prefs.taskbarFlash }
         },
+        setTitleBlink(enabled) {
+          prefs.titleBlink = Boolean(enabled)
+          attentionTracker?.refresh()
+          savePreferences(win, prefs)
+          persistConfig().catch(() => {})
+          return { titleBlink: prefs.titleBlink }
+        },
         flash(kind = 'completion') {
           return startTaskbarFlash(kind)
         },
@@ -807,7 +1109,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function SoundSettingsSection() {
+      function NotificationSettingsSection() {
         const [state, setState] = React.useState(() => api.getState())
         const [notice, setNotice] = React.useState(null)
         const [busy, setBusy] = React.useState(false)
@@ -852,6 +1154,16 @@ window.__ModuleLoader__.load({
             text: taskbarFlash
               ? '任务栏闪烁提醒已开启（授权 / 任务完成）'
               : '任务栏闪烁提醒已关闭',
+          })
+        }
+
+        const onToggleTitleBlink = (event) => {
+          const titleBlink = event.target.checked
+          setConfigLocal((config) => ({ ...config, titleBlink }))
+          api.setTitleBlink(titleBlink)
+          setNotice({
+            kind: 'ok',
+            text: titleBlink ? '会话标题闪烁提醒已开启' : '会话标题闪烁提醒已关闭',
           })
         }
 
@@ -1170,15 +1482,15 @@ window.__ModuleLoader__.load({
 
         return h(
           'section',
-          { style: pageStyle, 'data-dsh-sound-notifications-settings': 'true' },
+          { style: pageStyle, 'data-dsh-notifications-settings': 'true' },
           h(
             'header',
             null,
-            h('h2', { style: { margin: 0, fontSize: 20, fontWeight: 600 } }, '音效通知'),
+            h('h2', { style: { margin: 0, fontSize: 20, fontWeight: 600 } }, '通知'),
             h(
               'p',
               { style: { ...mutedStyle, marginTop: 6 } },
-              '任务完成、助手提问或等待授权时播放提示音；等待授权和任务完成时还可让 Windows 任务栏图标闪烁。切到别的窗口后也能收到提醒。',
+              '任务完成、助手提问或等待授权时播放提示音；等待授权和任务完成时还可让 Windows 任务栏图标闪烁，需要处理的会话与工作区标题也会闪烁提醒。切到别的窗口后也能收到提醒。',
             ),
           ),
           noticeNode,
@@ -1200,11 +1512,11 @@ window.__ModuleLoader__.load({
               { style: { display: 'flex', flexDirection: 'column', gap: 7 } },
               h(
                 'label',
-                { htmlFor: 'dsh-sound-notifications-volume', style: { fontSize: 13 } },
+                { htmlFor: 'dsh-notifications-volume', style: { fontSize: 13 } },
                 `音量：${Math.round(state.config.volume * 100)}%`,
               ),
               h('input', {
-                id: 'dsh-sound-notifications-volume',
+                id: 'dsh-notifications-volume',
                 type: 'range',
                 min: 0,
                 max: 1,
@@ -1236,6 +1548,21 @@ window.__ModuleLoader__.load({
               'p',
               { style: mutedStyle },
               '当助手等待授权、确认计划或任务完成时，让 Windows 任务栏的 DSH 图标持续闪烁；切回 DSH 窗口后自动停止。此提醒独立于提示音和音量，且仅在 Windows 桌面版生效。',
+            ),
+            h(
+              'label',
+              { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: state.config.titleBlink,
+                onChange: onToggleTitleBlink,
+              }),
+              h('strong', { style: { fontSize: 14 } }, '会话标题闪烁提醒（等待处理 / 任务完成）'),
+            ),
+            h(
+              'p',
+              { style: mutedStyle },
+              '当助手等待授权、确认计划或任务完成时，让侧边栏中对应的会话和工作区标题闪烁：等待处理为红色快闪，完成或失败为琥珀色慢闪。此提醒独立于提示音、音量与任务栏闪烁开关。',
             ),
           ),
           h(
@@ -1353,6 +1680,7 @@ window.__ModuleLoader__.load({
         let previous = snapshotToStateMap(status.getSnapshot())
         const completionSignaled = new Set()
         let disposed = false
+        attentionTracker = createAttentionTracker(win, ctx, prefs)
 
         const onActivity = () => {
           if (disposed) return
@@ -1364,7 +1692,7 @@ window.__ModuleLoader__.load({
         win.addEventListener('keydown', onActivity, true)
         win.addEventListener('touchstart', onActivity, { capture: true, passive: true })
         win.addEventListener('focus', onActivity)
-        win.__dshSoundNotifications = api
+        win.__dshNotifications = api
 
         const unsubscribe = status.subscribe(() => {
           if (disposed) return
@@ -1374,6 +1702,7 @@ window.__ModuleLoader__.load({
           const signal = highestPriorityChange(previous, current, ctx, completionSignaled)
           previous = current
           if (signal) notify(signal)
+          attentionTracker?.refresh()
         })
 
         return () => {
@@ -1388,7 +1717,11 @@ window.__ModuleLoader__.load({
           win.removeEventListener('keydown', onActivity, true)
           win.removeEventListener('touchstart', onActivity, true)
           win.removeEventListener('focus', onActivity)
-          if (win.__dshSoundNotifications === api) delete win.__dshSoundNotifications
+          try {
+            attentionTracker?.destroy()
+          } catch {}
+          attentionTracker = null
+          if (win.__dshNotifications === api) delete win.__dshNotifications
           engine.dispose()
         }
       })
@@ -1404,18 +1737,24 @@ window.__ModuleLoader__.load({
           ctx.slots.register(
             {
               name: 'settings.section',
-              id: 'sound-notifications',
+              id: 'notifications',
               order: 120,
-              label: '音效通知',
+              label: '通知',
             },
-            SoundSettingsSection,
+            NotificationSettingsSection,
           ),
         )
       }
     }
 
     module.exports.apply = apply
-    module.exports.inject = ['uiSession', 'uiSession.sessionStatus', 'sessions', 'slots']
+    module.exports.inject = [
+      'uiSession',
+      'uiSession.sessionStatus',
+      'sessions',
+      'workspaces',
+      'slots',
+    ]
     return module.exports
   },
 })

@@ -29,6 +29,7 @@ test('creates the sound folder and starts with builtin defaults', async (t) => {
   assert.equal(state.saved, false)
   assert.deepEqual(state.config, defaultConfig())
   assert.equal(state.config.taskbarFlash, true)
+  assert.equal(state.config.titleBlink, true)
   assert.deepEqual(state.library, [])
   assert.equal(state.directory, path.join(root, 'sounds'))
   assert.equal('bundledSounds' in state, false)
@@ -68,6 +69,7 @@ test('uploads, deduplicates, reads, binds, and deletes audio files', async (t) =
   let state = await store.saveConfig({
     volume: 3,
     taskbarFlash: false,
+    titleBlink: false,
     sounds: {
       question: { source: 'file', name: '提示 (2).wav' },
       approval: { source: 'file', name: 'missing.wav' },
@@ -76,6 +78,7 @@ test('uploads, deduplicates, reads, binds, and deletes audio files', async (t) =
   assert.equal(state.saved, true)
   assert.equal(state.config.volume, 1)
   assert.equal(state.config.taskbarFlash, false)
+  assert.equal(state.config.titleBlink, false)
   assert.deepEqual(state.config.sounds.question, {
     source: 'file',
     name: '提示 (2).wav',
@@ -90,10 +93,12 @@ test('uploads, deduplicates, reads, binds, and deletes audio files', async (t) =
   state = await restarted.state()
   assert.equal(state.config.sounds.question.name, '提示 (2).wav')
   assert.equal(state.config.taskbarFlash, false)
+  assert.equal(state.config.titleBlink, false)
 
   state = await restarted.saveConfig({ volume: 0.4 })
   assert.equal(state.config.volume, 0.4)
   assert.equal(state.config.taskbarFlash, false)
+  assert.equal(state.config.titleBlink, false)
 
   const file = await restarted.readFile('提示 (2).wav')
   assert.equal(file.mime, 'audio/wav')
@@ -181,18 +186,18 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
   assert.deepEqual(inject, ['connection'])
   apply(ctx, { rootDir: root })
   assert.equal(registered.size, 6)
-  assert.equal(registered.has('GET /api/sound-notifications/bundled'), false)
+  assert.equal(registered.has('GET /api/notifications/bundled'), false)
   for (const route of registered.values()) {
     assert.equal(route.requestBody, 'buffered')
   }
 
   const route = (method, leaf) => {
-    const value = registered.get(`${method} /api/sound-notifications${leaf}`)
+    const value = registered.get(`${method} /api/notifications${leaf}`)
     assert.ok(value, `${method} ${leaf} not registered`)
     return value.fetch
   }
 
-  const stateResponse = await route('GET', '/state')(new Request('http://dsh.local/api/sound-notifications/state'))
+  const stateResponse = await route('GET', '/state')(new Request('http://dsh.local/api/notifications/state'))
   assert.equal(stateResponse.status, 200)
   const stateBody = await stateResponse.json()
   assert.equal(stateBody.ok, true)
@@ -200,7 +205,7 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
   assert.equal(typeof stateBody.taskbarFlashSupported, 'boolean')
 
   const uploadResponse = await route('POST', '/upload')(
-    new Request('http://dsh.local/api/sound-notifications/upload', {
+    new Request('http://dsh.local/api/notifications/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: '提醒.wav', data: WAV_BASE64 }),
@@ -213,7 +218,7 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
   assert.equal(uploadBody.library[0].name, '提醒.wav')
 
   const configResponse = await route('POST', '/config')(
-    new Request('http://dsh.local/api/sound-notifications/config', {
+    new Request('http://dsh.local/api/notifications/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -231,20 +236,20 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
   assert.equal(configBody.config.sounds.completion.name, '提醒.wav')
 
   const fileResponse = await route('GET', '/file')(
-    new Request('http://dsh.local/api/sound-notifications/file?name=' + encodeURIComponent('提醒.wav')),
+    new Request('http://dsh.local/api/notifications/file?name=' + encodeURIComponent('提醒.wav')),
   )
   assert.equal(fileResponse.status, 200)
   assert.equal(fileResponse.headers.get('content-type'), 'audio/wav')
   assert.deepEqual(Buffer.from(await fileResponse.arrayBuffer()), WAV_BYTES)
 
   const badResponse = await route('GET', '/file')(
-    new Request('http://dsh.local/api/sound-notifications/file?name=../config.json'),
+    new Request('http://dsh.local/api/notifications/file?name=../config.json'),
   )
   assert.equal(badResponse.status, 400)
   assert.equal((await badResponse.json()).ok, false)
 
   const deleteResponse = await route('POST', '/delete')(
-    new Request('http://dsh.local/api/sound-notifications/delete', {
+    new Request('http://dsh.local/api/notifications/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: '提醒.wav' }),
@@ -259,7 +264,7 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
   })
 
   const flashResponse = await route('POST', '/flash')(
-    new Request('http://dsh.local/api/sound-notifications/flash', {
+    new Request('http://dsh.local/api/notifications/flash', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'start', kind: 'approval' }),
@@ -269,7 +274,7 @@ test('Host routes expose state, upload, config, audio, and delete without a bund
   assert.equal((await flashResponse.json()).supported, stateBody.taskbarFlashSupported)
 
   const badFlashResponse = await route('POST', '/flash')(
-    new Request('http://dsh.local/api/sound-notifications/flash', {
+    new Request('http://dsh.local/api/notifications/flash', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'explode' }),
@@ -320,4 +325,6 @@ test('legacy orca bindings fall back to builtin while explicit file and builtin 
   })
   assert.equal(JSON.parse(await fs.readFile(path.join(root, 'config.json'), 'utf8')).version, 1)
   assert.deepEqual(normalizeConfig({}), defaultConfig())
+  assert.equal(normalizeConfig({ titleBlink: 'yes' }).titleBlink, true)
+  assert.equal(normalizeConfig({ titleBlink: false }).titleBlink, false)
 })

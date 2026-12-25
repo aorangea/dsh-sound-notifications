@@ -1,10 +1,11 @@
 /**
- * Host-side storage for sound notification preferences and user audio files.
+ * Host-side storage for notification preferences and user audio files.
  *
  * Files are plain files in <root>/sounds so the user can manage them with
  * Explorer. The browser chooses a sound per event; this module validates and
  * persists that choice in <root>/config.json.
  */
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -31,9 +32,9 @@ export const MAX_FILES = 200
 
 const README_NAME = 'README.txt'
 const README_TEXT = [
-  'DSH 音效通知音效目录',
+  'DSH 通知音效目录',
   '',
-  '把自定义提示音直接放进这个文件夹，或在 DSH「设置 → 音效通知」里上传。',
+  '把自定义提示音直接放进这个文件夹，或在 DSH「设置 → 通知」里上传。',
   '然后在设置页把「任务完成 / 助手提问 / 授权阻塞」分别改成你喜欢的音效。',
   '',
   `支持格式：${Object.keys(AUDIO_MIME).map((ext) => `.${ext}`).join(' ')}`,
@@ -54,10 +55,24 @@ export class SoundStoreError extends Error {
 }
 
 export function defaultRootDir() {
-  return (
-    process.env.DSH_SOUND_NOTIFICATIONS_DIR ||
-    path.join(os.homedir(), '.dsh', 'sound-notifications')
-  )
+  const explicit =
+    process.env.DSH_NOTIFICATIONS_DIR || process.env.DSH_SOUND_NOTIFICATIONS_DIR
+  if (explicit) return explicit
+  const current = path.join(os.homedir(), '.dsh', 'notifications')
+  const legacy = path.join(os.homedir(), '.dsh', 'sound-notifications')
+  try {
+    // One-time copy from the folder used before the plugin was renamed. The
+    // legacy folder is kept as a backup and is never modified.
+    if (!fsSync.existsSync(current) && fsSync.existsSync(legacy)) {
+      const staging = `${current}.migrating-${process.pid}`
+      fsSync.rmSync(staging, { recursive: true, force: true })
+      fsSync.cpSync(legacy, staging, { recursive: true })
+      fsSync.renameSync(staging, current)
+    }
+  } catch {
+    // Fall through to the new path; the old folder stays untouched.
+  }
+  return current
 }
 
 function builtinChoice(kind) {
@@ -73,6 +88,7 @@ export function defaultConfig() {
     enabled: true,
     volume: DEFAULT_VOLUME,
     taskbarFlash: true,
+    titleBlink: true,
     sounds: Object.fromEntries(SOUND_EVENTS.map((kind) => [kind, defaultChoice(kind)])),
   }
 }
@@ -142,6 +158,8 @@ export function normalizeConfig(raw, libraryNames) {
       typeof source.taskbarFlash === 'boolean'
         ? source.taskbarFlash
         : fallback.taskbarFlash,
+    titleBlink:
+      typeof source.titleBlink === 'boolean' ? source.titleBlink : fallback.titleBlink,
     sounds,
   }
 }
@@ -297,6 +315,8 @@ export function createSoundStore(options = {}) {
           volume: patch.volume === undefined ? current.volume : patch.volume,
           taskbarFlash:
             patch.taskbarFlash === undefined ? current.taskbarFlash : patch.taskbarFlash,
+          titleBlink:
+            patch.titleBlink === undefined ? current.titleBlink : patch.titleBlink,
           sounds:
             patch.sounds && typeof patch.sounds === 'object' && !Array.isArray(patch.sounds)
               ? { ...current.sounds, ...patch.sounds }

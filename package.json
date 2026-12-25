@@ -1,7 +1,7 @@
 {
-  "name": "dsh-sound-notifications",
-  "version": "0.5.1",
-  "description": "DSH 桌面客户端音效与任务栏闪烁提醒：任务完成、提问、授权阻塞，支持设置页试听、调音量、选择备用合成音、上传自定义音频，以及授权/完成时闪烁 Windows 任务栏图标。",
+  "name": "dsh-notifications",
+  "version": "0.6.0",
+  "description": "DSH 通知提醒：任务完成、提问、授权阻塞时播放音效并闪烁 Windows 任务栏图标，需要处理的会话与工作区标题也会闪烁；支持设置页试听、调音量、选择备用合成音与上传自定义音频。",
   "type": "module",
   "license": "MIT",
   "exports": {
@@ -35,8 +35,10 @@
       "inject": [
         "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
         "@deepseek-ai/dsh-client-ui-session",
-        "@deepseek-ai/dsh-client-ui-session-status"
+        "@deepseek-ai/dsh-client-ui-session-status",
+        "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
   }

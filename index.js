@@ -1,5 +1,5 @@
 /**
- * Host half of dsh-sound-notifications.
+ * Host half of dsh-notifications.
  *
  * It owns the user's audio file folder and the persisted per-event choice.
  * The browser half renders the settings page and plays the selected sound.
@@ -17,7 +17,7 @@ import {
 
 export const inject = ['connection']
 
-const BASE = '/api/sound-notifications'
+const BASE = '/api/notifications'
 const MAX_CONFIG_BODY = 64 * 1024
 const MAX_UPLOAD_BODY = 12 * 1024 * 1024
 const MAX_DELETE_BODY = 8 * 1024
@@ -40,8 +40,8 @@ function failure(error) {
       ? error.status
       : 500
   const message =
-    status === 500 ? '音效通知服务内部错误' : String(error?.message || '请求失败')
-  if (status === 500) console.warn('[dsh-sound-notifications]', error)
+    status === 500 ? '通知服务内部错误' : String(error?.message || '请求失败')
+  if (status === 500) console.warn('[dsh-notifications]', error)
   return json(status, { ok: false, error: message })
 }
 
@@ -153,7 +153,7 @@ export function apply(ctx, config = {}) {
       }
       taskbarFlash.stop()
     }
-  }, 'dsh-sound-notifications: sound library routes')
+  }, 'dsh-notifications: notification routes')
 }
 
 async function handleState(store, request, taskbarFlash) {
